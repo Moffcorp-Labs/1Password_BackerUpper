@@ -62,50 +62,8 @@ $ErrorActionPreference = 'Stop'
 
 # ---- Helpers (shared patterns from other scripts) --------------------------------
 
-function Invoke-OpCli {
-    param([Parameter(Mandatory)][string[]]$Arguments)
-
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'op'
-    $escaped = $Arguments | ForEach-Object {
-        if ($_ -match '[\s"]') {
-            '"{0}"' -f ($_ -replace '"', '\"')
-        } else { $_ }
-    }
-    $psi.Arguments = $escaped -join ' '
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    # Do NOT touch $psi.EnvironmentVariables -- on .NET Framework, accessing it
-    # copies the entire environment into a case-insensitive StringDictionary which
-    # can throw on duplicate env var names and corrupt the ProcessStartInfo.
-
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit()
-        $exitCode = $proc.ExitCode
-    }
-    finally {
-        $proc.Dispose()
-    }
-
-    return [PSCustomObject]@{
-        Output   = $stdout
-        Error    = $stderr
-        ExitCode = $exitCode
-    }
-}
-
-function ConvertFrom-JsonArray {
-    param([Parameter(Mandatory)][string]$Json)
-    $parsed = $Json | ConvertFrom-Json
-    if ($null -eq $parsed) { return ,@() }
-    if ($parsed -is [Array]) { return ,$parsed }
-    return ,@($parsed)
-}
+# Shared op CLI helpers (Invoke-OpCli, ConvertFrom-JsonArray)
+. (Join-Path $PSScriptRoot 'OpCli.ps1')
 
 # Vault types that cannot be granted to service accounts.
 # 1Password rejects: Personal, Employee, and the default "Everyone" shared vault.
@@ -327,8 +285,7 @@ function New-BackupServiceAccount {
     )
 
     # Build vault arguments: --vault "vault_id:read_items" for each vault
-    # Quote the name in case it contains spaces
-    $createArgs = @('service-account', 'create', "`"$Name`"")
+    $createArgs = @('service-account', 'create', $Name)
     foreach ($v in $Vaults) {
         $createArgs += '--vault'
         $createArgs += "$($v.id):read_items"

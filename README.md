@@ -20,7 +20,7 @@ Windows Scheduled Task (daily @ 2AM)
        └─ Secure-wipes temp files
 ```
 
-**Encryption**: A random AES-256 key encrypts the archive data via `CryptoStream` (constant memory, no size limit). The AES key is then wrapped in a CMS/PKCS#7 envelope using the backup certificate's public key. Only the `.pfx` private key (stored in a physical safe) can decrypt.
+**Encryption**: A random AES-256 key encrypts the archive data via `CryptoStream` (constant memory, no size limit), and an HMAC-SHA256 over the result lets the restore reject a changed archive before it decrypts a byte. The AES and HMAC keys are then wrapped in a CMS/PKCS#7 envelope (AES-256) using the backup certificate's public key. Only the `.pfx` private key (stored in a physical safe) can decrypt.
 
 ## Prerequisites
 
@@ -73,7 +73,10 @@ See [docs/SETUP.md](docs/SETUP.md) for the full 10-step walkthrough.
 │   ├── Initialize-Credential.ps1       # One-time service account token storage
 │   ├── Install-ScheduledTask.ps1       # Windows Task Scheduler setup
 │   ├── Sync-VaultAccess.ps1            # Auto-detect + fix service account vault gaps
-│   └── Test-VaultCoverage.ps1          # Audit which vaults are being backed up
+│   ├── Test-VaultCoverage.ps1          # Audit which vaults are being backed up
+│   └── OpCli.ps1                       # Shared op CLI helper (loaded by the other scripts)
+├── tests/
+│   └── Run-Tests.ps1                   # Tests with a fake op CLI (PowerShell 5.1 and 7)
 ├── docs/
 │   ├── SETUP.md                        # Full setup guide
 │   ├── RECOVERY.md                     # Restore runbook (extract-only or full)
@@ -150,6 +153,8 @@ See [docs/RECOVERY.md](docs/RECOVERY.md) for the full runbook including manual d
 | Service account token | DPAPI-encrypted file (`Export-Clixml`) | Same Windows user + same machine only |
 
 **Key principle**: The backup server can create encrypted archives but **cannot decrypt them**. Decryption requires the `.pfx` from the physical safe.
+
+**Limit**: The HMAC proves that an archive was not changed after the backup. It does not prove who made the archive: a person who has the public certificate and write access to `BackupPath` can put a complete forged archive there. Restrict write access to `BackupPath`, and review the extracted data before you use `-Restore`.
 
 ## Vault Coverage SOP
 

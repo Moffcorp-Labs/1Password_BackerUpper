@@ -53,7 +53,7 @@ $ErrorActionPreference = 'Stop'
 $TaskName = '1Password BCDR Backup'
 $TaskPath = '\BCDR\'
 
-# ─── Uninstall ─────────────────────────────────────────────────────────────────
+# --- Uninstall -----------------------------------------------------------------
 
 if ($Uninstall) {
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
@@ -67,7 +67,7 @@ if ($Uninstall) {
     exit 0
 }
 
-# ─── Resolve Paths ─────────────────────────────────────────────────────────────
+# --- Resolve Paths -------------------------------------------------------------
 
 if (-not $ScriptPath) {
     $ScriptPath = Join-Path $PSScriptRoot 'Backup-1Password.ps1'
@@ -87,13 +87,13 @@ else {
     Write-Host "WARNING: Config file not found at $ConfigPath. Task will be created but may fail at runtime." -ForegroundColor Yellow
 }
 
-# ─── PowerShell Executable ────────────────────────────────────────────────────
+# --- PowerShell Executable ----------------------------------------------------
 
 # All scripts target PowerShell 5.1 -- always use Windows PowerShell
 $psExecutable = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 Write-Host "Using Windows PowerShell 5.1: $psExecutable"
 
-# ─── Build Task Definition ─────────────────────────────────────────────────────
+# --- Build Task Definition -----------------------------------------------------
 
 $arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File `"$ScriptPath`" -ConfigPath `"$ConfigPath`""
 
@@ -117,7 +117,7 @@ $principal = New-ScheduledTaskPrincipal `
     -LogonType S4U `
     -RunLevel Highest
 
-# ─── Register Task ─────────────────────────────────────────────────────────────
+# --- Register Task -------------------------------------------------------------
 
 $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
 if ($existing) {

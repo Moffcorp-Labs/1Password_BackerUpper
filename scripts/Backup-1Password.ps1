@@ -38,7 +38,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 
-# ─── Script-scoped state ───────────────────────────────────────────────────────
+# --- Script-scoped state -------------------------------------------------------
 
 $script:Config    = $null
 $script:LogPath   = $null
@@ -47,7 +47,7 @@ $script:Mutex     = $null
 $script:StartTime = Get-Date
 $script:DryRunCompleted = $false
 
-# ─── Logging ───────────────────────────────────────────────────────────────────
+# --- Logging -------------------------------------------------------------------
 
 function Write-Log {
     param(
@@ -73,76 +73,12 @@ function Write-Log {
     }
 }
 
-# ─── op CLI helper ─────────────────────────────────────────────────────────────
+# --- op CLI helper -------------------------------------------------------------
 
-function Invoke-OpCli {
-    <#
-    .SYNOPSIS
-        Runs an op CLI command, separating stdout from stderr to avoid JSON corruption.
-    #>
-    param(
-        [Parameter(Mandatory)]
-        [string[]]$Arguments
-    )
+# Shared op CLI helpers (Invoke-OpCli, ConvertFrom-JsonArray)
+. (Join-Path $PSScriptRoot 'OpCli.ps1')
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'op'
-    # Properly quote each argument to prevent injection via spaces/quotes
-    # in vault names, item titles, or service account names.
-    $escaped = $Arguments | ForEach-Object {
-        if ($_ -match '[\s"]') {
-            '"{0}"' -f ($_ -replace '"', '\"')
-        } else { $_ }
-    }
-    $psi.Arguments = $escaped -join ' '
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    # Service account token is inherited from the parent process environment
-    # (set by Set-ServiceAccountToken). Do NOT touch $psi.EnvironmentVariables
-    # -- on .NET Framework, accessing it copies the entire environment into a
-    # case-insensitive StringDictionary which can throw on duplicate env var
-    # names (common on Windows) and corrupt the ProcessStartInfo.
-
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit()
-        $exitCode = $proc.ExitCode
-    }
-    finally {
-        $proc.Dispose()
-    }
-
-    if ($stderr) {
-        Write-Log "op stderr: $stderr" -Level WARN
-    }
-
-    return [PSCustomObject]@{
-        Output   = $stdout
-        Error    = $stderr
-        ExitCode = $exitCode
-    }
-}
-
-function ConvertFrom-JsonArray {
-    <#
-    .SYNOPSIS
-        Parses JSON and always returns a flat array.
-        Works around PS 5.1 ConvertFrom-Json which outputs a JSON array as a
-        single pipeline object instead of enumerating elements.
-    #>
-    param([Parameter(Mandatory)][string]$Json)
-
-    $parsed = $Json | ConvertFrom-Json
-    if ($null -eq $parsed) { return ,@() }
-    if ($parsed -is [Array]) { return ,$parsed }
-    return ,@($parsed)
-}
-
-# ─── Configuration ─────────────────────────────────────────────────────────────
+# --- Configuration -------------------------------------------------------------
 
 function Initialize-Configuration {
     if (-not $ConfigPath) {
@@ -194,17 +130,20 @@ function Initialize-Configuration {
     Write-Log "Retention: $($script:Config.RetentionDays) days"
 }
 
-# ─── Concurrency Guard ─────────────────────────────────────────────────────────
+# --- Concurrency Guard ---------------------------------------------------------
 
 function Enter-BackupMutex {
     $script:Mutex = New-Object System.Threading.Mutex($false, 'Global\BCDR_1PW_Backup')
-    if (-not $script:Mutex.WaitOne(0)) {
+    try { $acquired = $script:Mutex.WaitOne(0) }
+    # A run that was killed leaves the mutex abandoned. This run then owns it.
+    catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+    if (-not $acquired) {
         throw "Another backup is already running. Exiting."
     }
     Write-Log "Acquired backup mutex"
 }
 
-# ─── Authentication ────────────────────────────────────────────────────────────
+# --- Authentication ------------------------------------------------------------
 
 function Set-ServiceAccountToken {
     # Check if already set (e.g., by Task Scheduler environment)
@@ -229,7 +168,20 @@ function Set-ServiceAccountToken {
     }
 }
 
-# ─── Prerequisites ─────────────────────────────────────────────────────────────
+# --- Prerequisites -------------------------------------------------------------
+
+function Get-BackupCertificate {
+    param([Parameter(Mandatory)][string]$Thumbprint)
+
+    $cert = Get-ChildItem -Path 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\My' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Thumbprint -eq $Thumbprint } |
+        Select-Object -First 1
+
+    if (-not $cert) {
+        throw "Encryption certificate not found (thumbprint: $Thumbprint). Run New-BackupCertificate.ps1 or import the .cer file."
+    }
+    return $cert
+}
 
 function Test-Prerequisites {
     # Check op CLI
@@ -241,14 +193,7 @@ function Test-Prerequisites {
     Write-Log "op CLI version: $($opVersion.Output.Trim())"
 
     # Check encryption certificate
-    $thumbprint = $script:Config.CertificateThumbprint
-    $cert = Get-ChildItem -Path 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\My' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Thumbprint -eq $thumbprint } |
-        Select-Object -First 1
-
-    if (-not $cert) {
-        throw "Encryption certificate not found (thumbprint: $thumbprint). Run New-BackupCertificate.ps1 or import the .cer file."
-    }
+    $cert = Get-BackupCertificate -Thumbprint $script:Config.CertificateThumbprint
 
     if ($cert.NotAfter -lt (Get-Date)) {
         throw "Encryption certificate has expired ($($cert.NotAfter.ToString('yyyy-MM-dd'))). Generate a new certificate."
@@ -276,7 +221,7 @@ function Test-Prerequisites {
     Write-Log "All prerequisites validated"
 }
 
-# ─── Filename Sanitization ─────────────────────────────────────────────────────
+# --- Filename Sanitization -----------------------------------------------------
 
 function Get-SafeFileName {
     param([string]$Name)
@@ -292,7 +237,7 @@ function Get-SafeFileName {
     return $safe
 }
 
-# ─── Vault Export ──────────────────────────────────────────────────────────────
+# --- Vault Export --------------------------------------------------------------
 
 function Export-AllVaults {
     param(
@@ -446,7 +391,98 @@ function Export-AllVaults {
     return $manifest
 }
 
-# ─── Hybrid Encryption (AES-256 streaming + CMS key envelope) ─────────────────
+# --- Hybrid Encryption (AES-256 streaming + CMS key envelope) -----------------
+
+function Protect-BackupFile {
+    <#
+    .SYNOPSIS
+        Encrypts a file with AES-256-CBC and HMAC-SHA256 (encrypt-then-MAC).
+        The keys go in a CMS envelope for the certificate.
+
+    .DESCRIPTION
+        Output: [4-byte envelope length][CMS envelope][AES ciphertext][32-byte HMAC]
+        The envelope holds 80 bytes: AES key (32), IV (16), HMAC key (32).
+        The HMAC covers each byte before it, so a changed archive fails on restore.
+        AES-GCM is not used: .NET Framework 4.x (PowerShell 5.1) does not have it.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+    )
+
+    $aes = $null; $encryptor = $null; $fsIn = $null; $fsOut = $null; $cs = $null; $hmac = $null
+    $keyMaterial = New-Object byte[] 80
+    $macKey = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $aes = [System.Security.Cryptography.Aes]::Create()
+        $aes.KeySize = 256
+        $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+        $aes.GenerateKey()
+        $aes.GenerateIV()
+        $rng.GetBytes($macKey)
+
+        [Array]::Copy($aes.Key, 0, $keyMaterial, 0, 32)
+        [Array]::Copy($aes.IV, 0, $keyMaterial, 32, 16)
+        [Array]::Copy($macKey, 0, $keyMaterial, 48, 32)
+
+        # AES-256 for the envelope content: the .NET Framework default is 3DES.
+        $aes256 = New-Object System.Security.Cryptography.Pkcs.AlgorithmIdentifier(
+            (New-Object System.Security.Cryptography.Oid('2.16.840.1.101.3.4.1.42')))
+        $contentInfo = New-Object System.Security.Cryptography.Pkcs.ContentInfo(, $keyMaterial)
+        $cms = New-Object System.Security.Cryptography.Pkcs.EnvelopedCms($contentInfo, $aes256)
+        $cms.Encrypt((New-Object System.Security.Cryptography.Pkcs.CmsRecipient($Certificate)))
+        $envelope = $cms.Encode()
+
+        $fsOut = [System.IO.File]::Create($Destination)
+        $fsOut.Write([BitConverter]::GetBytes([int]$envelope.Length), 0, 4)
+        $fsOut.Write($envelope, 0, $envelope.Length)
+
+        # Stream-encrypt the file with AES
+        $encryptor = $aes.CreateEncryptor()
+        $cs = New-Object System.Security.Cryptography.CryptoStream($fsOut, $encryptor, [System.Security.Cryptography.CryptoStreamMode]::Write)
+        $fsIn = [System.IO.File]::OpenRead($Path)
+        $buffer = New-Object byte[] 81920
+        while ($true) {
+            $read = $fsIn.Read($buffer, 0, $buffer.Length)
+            if ($read -le 0) { break }
+            $cs.Write($buffer, 0, $read)
+        }
+        $cs.FlushFinalBlock()
+        $cs.Dispose(); $cs = $null   # also closes $fsOut
+        $fsIn.Dispose(); $fsIn = $null
+
+        # Append the HMAC of the envelope and the ciphertext
+        $hmac = New-Object System.Security.Cryptography.HMACSHA256(, $macKey)
+        $fsIn = [System.IO.File]::OpenRead($Destination)
+        $tag = $hmac.ComputeHash($fsIn)
+        $fsIn.Dispose(); $fsIn = $null
+        $fsOut = New-Object System.IO.FileStream($Destination, [System.IO.FileMode]::Append)
+        $fsOut.Write($tag, 0, $tag.Length)
+    }
+    catch {
+        # Do not leave a partial archive: retention would count it as a backup.
+        if ($cs) { $cs.Dispose(); $cs = $null }
+        if ($fsOut) { $fsOut.Dispose(); $fsOut = $null }
+        Remove-Item $Destination -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    finally {
+        if ($cs) { $cs.Dispose() }
+        if ($fsIn) { $fsIn.Dispose() }
+        if ($fsOut) { $fsOut.Dispose() }
+        if ($encryptor) { $encryptor.Dispose() }
+        if ($hmac) { $hmac.Dispose() }
+        if ($aes) { $aes.Dispose() }
+        $rng.Dispose()
+
+        # Zero key material from memory
+        [Array]::Clear($keyMaterial, 0, $keyMaterial.Length)
+        [Array]::Clear($macKey, 0, $macKey.Length)
+    }
+}
 
 function New-EncryptedArchive {
     <#
@@ -455,11 +491,9 @@ function New-EncryptedArchive {
 
     .DESCRIPTION
         1. Compress-Archive creates a .zip inside the secure temp directory.
-        2. A random AES-256 key + IV is generated.
-        3. The zip is encrypted with AES-256-CBC using CryptoStream (constant memory).
-        4. The AES key+IV is CMS-encrypted with the certificate (tiny payload).
-        5. Output format: [4-byte envelope length][CMS envelope][AES ciphertext]
-        6. A SHA-256 hash sidecar (.sha256) is written for integrity verification.
+        2. Protect-BackupFile encrypts the zip (AES-256-CBC + HMAC-SHA256,
+           keys in a CMS envelope for the certificate).
+        3. A SHA-256 hash sidecar (.sha256) is written for integrity verification.
     #>
     param(
         [Parameter(Mandatory)]
@@ -488,72 +522,10 @@ function New-EncryptedArchive {
     Write-Log "Archive size: $([math]::Round($zipSize / 1MB, 2)) MB (unencrypted)"
 
     # Load encryption certificate (public key only)
-    $cert = Get-ChildItem -Path 'Cert:\CurrentUser\My', 'Cert:\LocalMachine\My' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Thumbprint -eq $CertificateThumbprint } |
-        Select-Object -First 1
+    $cert = Get-BackupCertificate -Thumbprint $CertificateThumbprint
 
-    if (-not $cert) {
-        throw "Encryption certificate not found: $CertificateThumbprint"
-    }
-
-    Write-Log "Encrypting archive (hybrid AES-256-CBC + CMS envelope)..."
-    $aes = $null
-    $encryptor = $null
-    $fsIn = $null
-    $fsOut = $null
-    $cs = $null
-    try {
-        # Generate random AES-256 key and IV
-        $aes = New-Object System.Security.Cryptography.AesManaged
-        $aes.KeySize = 256
-        $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
-        $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
-        $aes.GenerateKey()
-        $aes.GenerateIV()
-
-        # CMS-encrypt the AES key material (48 bytes: 32 key + 16 IV)
-        $keyMaterial = New-Object byte[] 48
-        [Array]::Copy($aes.Key, 0, $keyMaterial, 0, 32)
-        [Array]::Copy($aes.IV, 0, $keyMaterial, 32, 16)
-
-        $contentInfo = New-Object System.Security.Cryptography.Pkcs.ContentInfo(, $keyMaterial)
-        $cms = New-Object System.Security.Cryptography.Pkcs.EnvelopedCms($contentInfo)
-        $recipient = New-Object System.Security.Cryptography.Pkcs.CmsRecipient($cert)
-        $cms.Encrypt($recipient)
-        $envelope = $cms.Encode()
-
-        # Write output: [4-byte envelope length][envelope][AES ciphertext]
-        $fsOut = [System.IO.File]::Create($encPath)
-        $envelopeLenBytes = [BitConverter]::GetBytes([int]$envelope.Length)
-        $fsOut.Write($envelopeLenBytes, 0, 4)
-        $fsOut.Write($envelope, 0, $envelope.Length)
-
-        # Stream-encrypt the zip with AES
-        $encryptor = $aes.CreateEncryptor()
-        $cs = New-Object System.Security.Cryptography.CryptoStream($fsOut, $encryptor, [System.Security.Cryptography.CryptoStreamMode]::Write)
-        $fsIn = [System.IO.File]::OpenRead($zipPath)
-
-        $buffer = New-Object byte[] 81920
-        while ($true) {
-            $read = $fsIn.Read($buffer, 0, $buffer.Length)
-            if ($read -le 0) { break }
-            $cs.Write($buffer, 0, $read)
-        }
-        $cs.FlushFinalBlock()
-    }
-    finally {
-        if ($cs) { $cs.Dispose() }
-        if ($fsIn) { $fsIn.Dispose() }
-        if ($fsOut) { $fsOut.Dispose() }
-        if ($encryptor) { $encryptor.Dispose() }
-
-        # Zero key material from memory
-        if ($keyMaterial) { [Array]::Clear($keyMaterial, 0, $keyMaterial.Length) }
-        if ($aes) {
-            if ($aes.Key) { [Array]::Clear($aes.Key, 0, $aes.Key.Length) }
-            $aes.Dispose()
-        }
-    }
+    Write-Log "Encrypting archive (AES-256-CBC + HMAC-SHA256, keys in CMS envelope)..."
+    Protect-BackupFile -Path $zipPath -Destination $encPath -Certificate $cert
 
     $encSize = (Get-Item $encPath).Length
     Write-Log "Encrypted archive: $encPath ($([math]::Round($encSize / 1MB, 2)) MB)"
@@ -599,7 +571,7 @@ function New-EncryptedArchive {
     return $encPath
 }
 
-# ─── Retention ─────────────────────────────────────────────────────────────────
+# --- Retention -----------------------------------------------------------------
 
 function Remove-ExpiredBackups {
     param(
@@ -655,7 +627,7 @@ function Remove-ExpiredBackups {
     Write-Log "Retention: pruned $removed archive(s), keeping $remaining"
 }
 
-# ─── Secure Cleanup ───────────────────────────────────────────────────────────
+# --- Secure Cleanup -----------------------------------------------------------
 
 function Remove-SecureTemp {
     <#
@@ -695,7 +667,7 @@ function Remove-SecureTemp {
     Write-Log "Temp directory securely wiped: $Path"
 }
 
-# ─── Main ──────────────────────────────────────────────────────────────────────
+# --- Main ----------------------------------------------------------------------
 
 $exitCode = 0
 try {
