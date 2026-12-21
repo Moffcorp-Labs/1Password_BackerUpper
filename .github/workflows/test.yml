@@ -24,3 +24,5 @@ jobs:
           # With no configuration the program must stop with exit code 1.
           code=0; docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp backerupper:ci || code=$?
           test "$code" -eq 1
+          code=0; docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp backerupper:ci check || code=$?
+          test "$code" -eq 1

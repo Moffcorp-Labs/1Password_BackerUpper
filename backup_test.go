@@ -15,8 +15,8 @@ import (
 
 const oldArchive = prefix + "20000101_000000.tar.gz.age"
 
-// backup runs one backup with the fake op and returns the decrypted archive entries.
-func backup(t *testing.T) (dir string, failures int, entries map[string]string) {
+// setup puts the fake op on PATH and returns a valid configuration and its key.
+func setup(t *testing.T) (config, *age.HybridIdentity) {
 	t.Helper()
 	bin := t.TempDir()
 	script, err := os.ReadFile("testdata/fake-op")
@@ -42,13 +42,20 @@ func backup(t *testing.T) (dir string, failures int, entries map[string]string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir = t.TempDir()
+	cfg.Dir = t.TempDir()
+	return cfg, id
+}
+
+// backup runs one backup with the fake op and returns the decrypted archive entries.
+func backup(t *testing.T) (dir string, failures int, entries map[string]string) {
+	t.Helper()
+	cfg, id := setup(t)
+	dir = cfg.Dir
 	if err := os.WriteFile(filepath.Join(dir, oldArchive), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	cfg.Dir = dir
-	failures, err = run(context.Background(), cfg)
+	failures, err := run(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +156,20 @@ func TestIncompleteBackup(t *testing.T) {
 	}
 	if !exists(filepath.Join(dir, oldArchive)) {
 		t.Error("old archive was pruned after an incomplete backup")
+	}
+}
+
+func TestCheck(t *testing.T) {
+	cfg, _ := setup(t)
+	if err := check(context.Background(), cfg); err != nil {
+		t.Errorf("check with a good configuration: %v", err)
+	}
+	if left, _ := os.ReadDir(cfg.Dir); len(left) != 0 {
+		t.Errorf("check left %d file(s) in the backup folder", len(left))
+	}
+	cfg.Dir = filepath.Join(cfg.Dir, "missing")
+	if err := check(context.Background(), cfg); err == nil {
+		t.Error("check passed with a backup folder that does not exist")
 	}
 }
 

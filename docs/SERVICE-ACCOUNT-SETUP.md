@@ -45,7 +45,7 @@ When ANY new vault is created in your organization:
 1. Create a new service account in **Settings → Service Accounts**
 2. Grant **Read Items** to ALL vaults
 3. Replace the token in `backerupper.env`
-4. Run one backup and check that the new vault ID is in the log and the exit code is 0
+4. Run `docker compose run --rm backup check` and confirm that the new vault is in the list
 5. Delete the old service account
 
 A vault that the service account cannot read is not in the backup, and the backup shows no error for it.
@@ -56,7 +56,7 @@ Add this step to your organization's vault creation procedure:
 
 > **After creating a new vault:**
 > - [ ] Create a new backup service account with access to all vaults, and replace the token
-> - [ ] Run one backup and check that the new vault is in the log
+> - [ ] Run `docker compose run --rm backup check` and confirm that the new vault is in the list
 
 ## Token Rotation
 

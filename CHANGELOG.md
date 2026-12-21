@@ -14,6 +14,7 @@ Version 2 is a rewrite in Go that runs as a container. Version 1 (PowerShell, Wi
 - Archives are `tar.gz` encrypted with `age`. The standard `age` and `tar` tools recover them
 - The export is streamed into the encrypted archive: no plaintext on disk
 - Token from `OP_SERVICE_ACCOUNT_TOKEN` or from a secret file (`OP_SERVICE_ACCOUNT_TOKEN_FILE`)
+- `check` argument: tests the token, the key and the backup folder, and lists the vaults the backup covers
 - `compose.yaml` with a hardened run configuration
 
 ### Changed
@@ -22,7 +23,7 @@ Version 2 is a rewrite in Go that runs as a container. Version 1 (PowerShell, Wi
 
 ### Removed
 - The PowerShell scripts, the Windows scheduled task, the certificate and DPAPI setup
-- Automatic restore into 1Password, `Sync-VaultAccess` and `Test-VaultCoverage`
+- Automatic restore into 1Password and `Sync-VaultAccess`. `check` replaces `Test-VaultCoverage`
 
 ## [1.1.0] - on branch `v1-powershell`
 

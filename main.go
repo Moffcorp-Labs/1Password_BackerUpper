@@ -1,6 +1,8 @@
 // BackerUpper backs up all 1Password vaults a service account can read
 // to one age-encrypted archive, then exits.
 //
+// With the argument "check" it tests the configuration and makes no backup.
+//
 // Exit codes: 0 complete backup, 1 no backup, 2 incomplete backup.
 package main
 
@@ -71,8 +73,21 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if len(os.Args) > 1 {
+		if len(os.Args) > 2 || os.Args[1] != "check" {
+			slog.Error("unknown arguments: the only argument is \"check\"")
+			os.Exit(1)
+		}
+		if err := check(ctx, cfg); err != nil {
+			slog.Error("check failed", "error", err.Error())
+			os.Exit(1)
+		}
+		return
+	}
+
 	failures, err := run(ctx, cfg)
-	stop()
 	switch {
 	case err != nil:
 		slog.Error("backup failed, no archive written", "error", err.Error())

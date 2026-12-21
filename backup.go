@@ -107,6 +107,50 @@ func cleanName(s string) string {
 	return s
 }
 
+// listVaults returns each vault the token can read, and op's JSON for each.
+func listVaults(ctx context.Context) ([]vaultStat, []json.RawMessage, error) {
+	out, err := op(ctx, "vault", "list", "--format", "json")
+	if err != nil {
+		return nil, nil, err
+	}
+	var raws []json.RawMessage
+	if err := json.Unmarshal(out, &raws); err != nil {
+		return nil, nil, fmt.Errorf("vault list: %w", err)
+	}
+	if len(raws) == 0 {
+		return nil, nil, errors.New("no vaults accessible: check the service account's vault access")
+	}
+	vaults := make([]vaultStat, len(raws))
+	for i, raw := range raws {
+		if err := json.Unmarshal(raw, &vaults[i]); err != nil || !idRE.MatchString(vaults[i].ID) {
+			return nil, nil, errors.New("vault list: unexpected entry")
+		}
+	}
+	return vaults, raws, nil
+}
+
+// check tests the configuration without a backup: the backup folder, the
+// token and the vault access. It is the only place that logs vault names,
+// so that the operator can compare them with the vaults of the account.
+func check(ctx context.Context, cfg config) error {
+	f, err := os.CreateTemp(cfg.Dir, ".check-*")
+	if err != nil {
+		return fmt.Errorf("backup folder is not writable: %w", err)
+	}
+	f.Close()
+	os.Remove(f.Name())
+
+	vaults, _, err := listVaults(ctx)
+	if err != nil {
+		return err
+	}
+	for _, v := range vaults {
+		slog.Info("vault readable", "vault", v.ID, "name", v.Name)
+	}
+	slog.Info("check passed: a vault that is not in this list is NOT backed up", "vaults", len(vaults))
+	return nil
+}
+
 // export writes every vault, item, document and attachment to tw.
 // A returned error means no usable backup. A failed vault, item or file
 // is counted in the manifest and the export continues.
@@ -116,23 +160,13 @@ func export(ctx context.Context, tw *tar.Writer) (manifest, error) {
 		m.OpVersion = strings.TrimSpace(string(v))
 	}
 
-	out, err := op(ctx, "vault", "list", "--format", "json")
+	vaults, raws, err := listVaults(ctx)
 	if err != nil {
 		return m, err
 	}
-	var vaults []json.RawMessage
-	if err := json.Unmarshal(out, &vaults); err != nil {
-		return m, fmt.Errorf("vault list: %w", err)
-	}
-	if len(vaults) == 0 {
-		return m, errors.New("no vaults accessible: check the service account's vault access")
-	}
 
-	for _, raw := range vaults {
-		var st vaultStat
-		if err := json.Unmarshal(raw, &st); err != nil || !idRE.MatchString(st.ID) {
-			return m, errors.New("vault list: unexpected entry")
-		}
+	for i, st := range vaults {
+		raw := raws[i]
 		fail := func(what, itemID string, err error) {
 			st.Failures++
 			slog.Error(what, "vault", st.ID, "item", itemID, "error", err.Error())

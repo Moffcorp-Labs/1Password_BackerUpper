@@ -44,15 +44,23 @@ You need Docker with Compose on the backup host, and [`age`](https://age-encrypt
    AGE_RECIPIENT=age1your_public_key
    ```
 
-4. **Run a backup**, then show its exit code:
+4. **Check the setup.** This tests the token, the key and the backup folder, and lists each vault the backup will cover. It makes no backup:
+
+   ```bash
+   docker compose run --rm backup check
+   ```
+
+   The first run builds the image. Compare the list with the vaults of your account: a vault that is not in the list is not backed up.
+
+5. **Run a backup**, then show its exit code:
 
    ```bash
    docker compose run --rm backup; echo "exit code: $?"
    ```
 
-   The first run builds the image. A complete backup ends with a log line `"msg":"archive written"` and exit code 0.
+   A complete backup ends with a log line `"msg":"archive written"` and exit code 0.
 
-5. **Schedule it** with the scheduler you already have. For cron: `0 2 * * * cd /path/to/1Password_BackerUpper && docker compose run --rm backup`. Alert on each exit code that is not 0.
+6. **Schedule it** with the scheduler you already have. For cron: `0 2 * * * cd /path/to/1Password_BackerUpper && docker compose run --rm backup`. Alert on each exit code that is not 0.
 
 Archives go to the Docker volume `backups`. For a real deployment, change the volume in [compose.yaml](compose.yaml) to a folder or a network share that is not on the backup host's own disk, and make it writable by user ID 65532.
 
@@ -68,13 +76,15 @@ Archives go to the Docker volume `backups`. For a real deployment, change the vo
 
 ## Exit Codes
 
+`check` exits with 0 (the setup is correct) or 1. A backup exits with:
+
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | Complete backup. | Nothing. |
 | 2 | Incomplete backup: one or more vaults, items or files failed. The archive is kept and no old archive is pruned. | Read the log lines with `"level":"ERROR"`. |
 | 1 | No backup. No archive was written. | Read the log. Check the token and the configuration. |
 
-Logs are JSON lines on stderr. They contain IDs and counts, never titles, values or file content. An error line names the vault ID and the item ID, which you can look up in 1Password.
+Logs are JSON lines on stderr. They contain IDs and counts, never titles, values or file content. Only `check` also shows vault names. An error line names the vault ID and the item ID, which you can look up in 1Password.
 
 ## Security Model
 
