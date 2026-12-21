@@ -11,7 +11,8 @@ Automated BCDR backup solution for 1Password Business. Exports all vaults via th
 Windows Scheduled Task (daily @ 2AM)
   └─ Backup-1Password.ps1
        ├─ Authenticates via service account token (DPAPI encrypted)
-       ├─ Exports all accessible vaults as JSON + document files
+       ├─ Exports all accessible vaults as JSON + document files + attachments
+       │    (archived items included; any export failure gives exit code 2)
        ├─ Compresses with Compress-Archive (.zip)
        ├─ Encrypts with AES-256-CBC (streaming) + CMS key envelope
        ├─ Writes BCDR_1PW_<timestamp>.zip.cms + .sha256 sidecar

@@ -15,6 +15,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Filters non-grantable vault types (Personal, Everyone, Employee)
   - Validates op CLI v2.26.0+ requirement
   - Verifies new SA access after creation
+- Backup now exports files attached to non-document items (`attachments/<item-id>/<file-id>/`)
+- Backup now exports archived items
+- `tests/Test-Export.ps1` -- export test with a fake `op` CLI
+
+### Fixed
+- A backup with a failed vault, item or file no longer reports success: it exits with code 2, records `FailureCount` in the manifest and does not prune older backups
 
 ## [1.0.0] - 2026-03-10
 

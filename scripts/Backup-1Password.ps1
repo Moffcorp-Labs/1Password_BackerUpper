@@ -300,6 +300,9 @@ function Export-AllVaults {
         [string]$OutputPath
     )
 
+    # Archived items are still data: op leaves them out unless this is set.
+    $env:OP_INCLUDE_ARCHIVE = 'true'
+
     Write-Log "Retrieving vault list..."
     $result = Invoke-OpCli @('vault', 'list', '--format', 'json')
     if ($result.ExitCode -ne 0) {
@@ -323,6 +326,8 @@ function Export-AllVaults {
         VaultCount       = $vaults.Count
         TotalItems       = 0
         TotalDocuments   = 0
+        TotalAttachments = 0
+        FailureCount     = 0
         Vaults           = @()
     }
 
@@ -332,6 +337,7 @@ function Export-AllVaults {
         $vaultDir = Join-Path $OutputPath "vaults\$($vault.id)"
         $itemsDir = Join-Path $vaultDir 'items'
         $docsDir  = Join-Path $vaultDir 'documents'
+        $attDir   = Join-Path $vaultDir 'attachments'
         New-Item -ItemType Directory -Path $itemsDir -Force | Out-Null
         New-Item -ItemType Directory -Path $docsDir -Force | Out-Null
 
@@ -341,7 +347,12 @@ function Export-AllVaults {
         # List all items in vault
         $itemResult = Invoke-OpCli @('item', 'list', '--vault', $vault.id, '--format', 'json')
         if ($itemResult.ExitCode -ne 0) {
-            Write-Log "  WARN: Failed to list items in vault $($vault.name): $($itemResult.Error)" -Level WARN
+            Write-Log "  Failed to list items in vault $($vault.name): $($itemResult.Error)" -Level ERROR
+            $manifest.FailureCount++
+            $manifest.Vaults += [ordered]@{
+                Id = $vault.id; Name = $vault.name
+                ItemCount = 0; DocumentCount = 0; AttachmentCount = 0; FailureCount = 1
+            }
             continue
         }
         $items = ConvertFrom-JsonArray -Json $itemResult.Output
@@ -350,13 +361,16 @@ function Export-AllVaults {
 
         $itemCount = 0
         $docCount  = 0
+        $attCount  = 0
+        $failCount = 0
 
         foreach ($item in $items) {
             try {
                 # Get full item details
                 $fullResult = Invoke-OpCli @('item', 'get', $item.id, '--vault', $vault.id, '--format', 'json')
                 if ($fullResult.ExitCode -ne 0) {
-                    Write-Log "  WARN: Failed to get item '$($item.title)': $($fullResult.Error)" -Level WARN
+                    Write-Log "  Failed to get item '$($item.title)': $($fullResult.Error)" -Level ERROR
+                    $failCount++
                     continue
                 }
                 $fullResult.Output | Set-Content (Join-Path $itemsDir "$($item.id).json") -Encoding UTF8
@@ -375,27 +389,54 @@ function Export-AllVaults {
                         $docCount++
                     }
                     else {
-                        Write-Log "  WARN: Failed to download document '$($item.title)'" -Level WARN
+                        Write-Log "  Failed to download document '$($item.title)': $($docResult.Error)" -Level ERROR
+                        $failCount++
+                    }
+                }
+                else {
+                    # shortcut: extra files attached to a DOCUMENT item are not exported, add them if such items exist.
+                    $full = $fullResult.Output | ConvertFrom-Json
+                    if ($full.PSObject.Properties['files']) {
+                        foreach ($file in @($full.files)) {
+                            # The file id in the path keeps two attachments with the same name apart.
+                            $fileDir = Join-Path (Join-Path $attDir $item.id) $file.id
+                            New-Item -ItemType Directory -Path $fileDir -Force | Out-Null
+                            $attFile = Join-Path $fileDir (Get-SafeFileName -Name $file.name)
+
+                            $attResult = Invoke-OpCli @('read', '--force', '--out-file', $attFile, "op://$($vault.id)/$($item.id)/$($file.id)")
+                            if ($attResult.ExitCode -eq 0 -and (Test-Path $attFile)) {
+                                $attCount++
+                            }
+                            else {
+                                Write-Log "  Failed to download attachment '$($file.name)' of item '$($item.title)': $($attResult.Error)" -Level ERROR
+                                $failCount++
+                            }
+                        }
                     }
                 }
             }
             catch {
-                Write-Log "  WARN: Failed to export item '$($item.title)' ($($item.id)): $_" -Level WARN
+                Write-Log "  Failed to export item '$($item.title)' ($($item.id)): $_" -Level ERROR
+                $failCount++
             }
 
             Start-Sleep -Milliseconds $delayMs
         }
 
         $manifest.Vaults += [ordered]@{
-            Id            = $vault.id
-            Name          = $vault.name
-            ItemCount     = $itemCount
-            DocumentCount = $docCount
+            Id              = $vault.id
+            Name            = $vault.name
+            ItemCount       = $itemCount
+            DocumentCount   = $docCount
+            AttachmentCount = $attCount
+            FailureCount    = $failCount
         }
-        $manifest.TotalItems     += $itemCount
-        $manifest.TotalDocuments += $docCount
+        $manifest.TotalItems       += $itemCount
+        $manifest.TotalDocuments   += $docCount
+        $manifest.TotalAttachments += $attCount
+        $manifest.FailureCount     += $failCount
 
-        Write-Log "  Exported: $itemCount items, $docCount documents"
+        Write-Log "  Exported: $itemCount items, $docCount documents, $attCount attachments, $failCount failure(s)"
     }
 
     # Write manifest
@@ -691,18 +732,27 @@ try {
             -DestinationDir $script:Config.BackupPath `
             -CertificateThumbprint $script:Config.CertificateThumbprint
 
-        # Prune old backups
-        Remove-ExpiredBackups `
-            -BackupPath $script:Config.BackupPath `
-            -RetentionDays $script:Config.RetentionDays
+        if ($manifest.FailureCount -gt 0) {
+            # The partial archive is kept, but older complete backups are not pruned
+            # and the task result is not 0, so the gap is visible.
+            $exitCode = 2
+            Write-Log "Backup is INCOMPLETE: $($manifest.FailureCount) export failure(s). Retention pruning skipped." -Level ERROR
+        }
+        else {
+            Remove-ExpiredBackups `
+                -BackupPath $script:Config.BackupPath `
+                -RetentionDays $script:Config.RetentionDays
+        }
 
         # Summary
         $elapsed = (Get-Date) - $script:StartTime
-        Write-Log "=== Backup Complete ==="
+        Write-Log "=== Backup $(if ($exitCode -eq 0) { 'Complete' } else { 'INCOMPLETE' }) ==="
         Write-Log "Archive : $archivePath"
         Write-Log "Vaults  : $($manifest.VaultCount)"
         Write-Log "Items   : $($manifest.TotalItems)"
         Write-Log "Docs    : $($manifest.TotalDocuments)"
+        Write-Log "Attach  : $($manifest.TotalAttachments)"
+        Write-Log "Failures: $($manifest.FailureCount)"
         Write-Log "Duration: $($elapsed.ToString('hh\:mm\:ss'))"
     }
 }
@@ -719,6 +769,7 @@ finally {
 
     # Clear sensitive environment variable
     $env:OP_SERVICE_ACCOUNT_TOKEN = $null
+    $env:OP_INCLUDE_ARCHIVE = $null
 
     # Release mutex
     if ($script:Mutex) {

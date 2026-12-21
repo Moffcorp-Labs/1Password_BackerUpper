@@ -34,6 +34,7 @@ Use this to inspect backup contents without restoring to 1Password.
 #        vault.json           -- vault metadata
 #        items/<id>.json      -- individual items (full JSON)
 #        documents/<id>/      -- binary document files
+#        attachments/<item-id>/<file-id>/  -- files attached to other items
 
 # 4. Securely delete PFX and extracted data when done
 Remove-Item .\BCDR_1PW_Backup_Key.pfx -Force
@@ -136,6 +137,8 @@ manifest.json
 ├── VaultCount        -- number of vaults
 ├── TotalItems        -- total items across all vaults
 ├── TotalDocuments    -- total document files
+├── TotalAttachments  -- total files attached to non-document items
+├── FailureCount      -- export failures; not 0 means the backup is incomplete
 └── Vaults[]          -- per-vault breakdown
 
 vaults/<vault-id>/
@@ -145,12 +148,18 @@ vaults/<vault-id>/
 └── documents/
     └── <item-id>/
         └── <filename>  -- binary document file
+└── attachments/
+    └── <item-id>/<file-id>/
+        └── <filename>  -- file attached to a non-document item
 ```
+
+`-Restore` does not re-attach the files in `attachments/`: add them to the restored items by hand. Archived items are in the backup and `-Restore` creates them as normal items.
 
 ## Post-Restore Verification
 
 After restoring, verify:
 
+- [ ] `FailureCount` in `manifest.json` is 0
 - [ ] Expected number of vaults present
 - [ ] Spot-check critical items (admin credentials, API keys)
 - [ ] Document files open correctly
