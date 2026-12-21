@@ -20,6 +20,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Run tests
-        shell: ${{ matrix.shell }}
+      # shell does not accept an expression, so there is one step for each shell.
+      - name: Run tests (PowerShell 7)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: ./tests/Run-Tests.ps1
+      - name: Run tests (Windows PowerShell 5.1)
+        if: matrix.shell == 'powershell'
+        shell: powershell
         run: ./tests/Run-Tests.ps1
