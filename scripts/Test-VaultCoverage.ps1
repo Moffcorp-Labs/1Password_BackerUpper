@@ -28,54 +28,16 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# ─── op CLI helper ─────────────────────────────────────────────────────────────
+# --- op CLI helper -------------------------------------------------------------
 
-function Invoke-OpCli {
-    param([Parameter(Mandatory)][string[]]$Arguments)
+# Shared op CLI helpers (Invoke-OpCli, ConvertFrom-JsonArray)
+. (Join-Path $PSScriptRoot 'OpCli.ps1')
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'op'
-    $escaped = $Arguments | ForEach-Object {
-        if ($_ -match '[\s"]') {
-            '"{0}"' -f ($_ -replace '"', '\"')
-        } else { $_ }
-    }
-    $psi.Arguments = $escaped -join ' '
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
+# --- Main ----------------------------------------------------------------------
 
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit()
-        $exitCode = $proc.ExitCode
-    }
-    finally {
-        $proc.Dispose()
-    }
-
-    return [PSCustomObject]@{
-        Output   = $stdout
-        Error    = $stderr
-        ExitCode = $exitCode
-    }
-}
-
-function ConvertFrom-JsonArray {
-    param([Parameter(Mandatory)][string]$Json)
-    $parsed = $Json | ConvertFrom-Json
-    if ($null -eq $parsed) { return ,@() }
-    if ($parsed -is [Array]) { return ,$parsed }
-    return ,@($parsed)
-}
-
-# ─── Main ──────────────────────────────────────────────────────────────────────
-
+$exitCode = 0
 try {
-    # ─── Authentication ────────────────────────────────────────────────────────
+    # --- Authentication --------------------------------------------------------
 
     if (-not $env:OP_SERVICE_ACCOUNT_TOKEN) {
         $credPath = Join-Path $env:USERPROFILE '.1pw-backup-cred.xml'
@@ -86,7 +48,7 @@ try {
         $env:OP_SERVICE_ACCOUNT_TOKEN = $cred.GetNetworkCredential().Password
     }
 
-    # ─── Verify Authentication ─────────────────────────────────────────────────
+    # --- Verify Authentication -------------------------------------------------
 
     $whoamiResult = Invoke-OpCli @('whoami', '--format', 'json')
     if ($whoamiResult.ExitCode -ne 0) {
@@ -99,7 +61,7 @@ try {
     $acctUrl  = if ($whoamiJson -match '"url"\s*:\s*"([^"]+)"') { $Matches[1] } else { 'unknown' }
     $acctUuid = if ($whoamiJson -match '"account_uuid"\s*:\s*"([^"]+)"') { $Matches[1] } else { 'unknown' }
 
-    # ─── Enumerate Vaults ──────────────────────────────────────────────────────
+    # --- Enumerate Vaults ------------------------------------------------------
 
     Write-Host "`n1Password Vault Coverage Audit" -ForegroundColor Cyan
     Write-Host ("=" * 60)
@@ -121,18 +83,20 @@ try {
     }
 
     $totalItems = 0
+    $listFailures = 0
     $results = foreach ($vault in $vaults) {
         $itemResult = Invoke-OpCli @('item', 'list', '--vault', $vault.id, '--format', 'json')
-        $items = @()
+        $count = 'LIST FAILED'
         if ($itemResult.ExitCode -eq 0) {
-            $items = ConvertFrom-JsonArray -Json $itemResult.Output
+            $count = (ConvertFrom-JsonArray -Json $itemResult.Output).Count
+            $totalItems += $count
         }
-        $totalItems += $items.Count
+        else { $listFailures++ }
 
         [PSCustomObject]@{
             VaultName = $vault.name
             VaultId   = $vault.id
-            ItemCount = $items.Count
+            ItemCount = $count
         }
     }
 
@@ -143,6 +107,11 @@ try {
     Write-Host "Accessible vaults : $($vaults.Count)" -ForegroundColor Green
     Write-Host "Total items       : $totalItems"
     Write-Host ("-" * 60)
+
+    if ($listFailures -gt 0) {
+        Write-Host "ERROR: could not list the items of $listFailures vault(s). The total is too low." -ForegroundColor Red
+        $exitCode = 1
+    }
 
     Write-Host "`nAction required:" -ForegroundColor Yellow
     Write-Host "  Compare the vault list above against ALL vaults in your 1Password"
@@ -155,3 +124,5 @@ try {
 finally {
     $env:OP_SERVICE_ACCOUNT_TOKEN = $null
 }
+
+exit $exitCode

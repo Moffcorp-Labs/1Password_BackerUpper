@@ -26,7 +26,7 @@ We will acknowledge your report within 48 hours and provide a timeline for a fix
 
 This tool handles sensitive data (1Password vault exports). Key security properties:
 
-- **Encryption at rest**: All backups are AES-256-CBC encrypted with CMS/PKCS#7 key wrapping
+- **Encryption at rest**: All backups are AES-256-CBC encrypted and HMAC-SHA256 authenticated, with CMS/PKCS#7 key wrapping
 - **Key separation**: The backup server holds only the public key; the private key (.pfx) is stored in a physical safe
 - **Credential protection**: The service account token is DPAPI-encrypted (Windows user + machine bound)
 - **Secure cleanup**: Temp files are overwritten with random data before deletion (best-effort on SSDs)

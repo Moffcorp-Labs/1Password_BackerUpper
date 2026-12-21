@@ -4,7 +4,7 @@
     Restores 1Password items from a CMS-encrypted BCDR backup archive.
 
 .DESCRIPTION
-    Decrypts a hybrid-encrypted backup archive (AES-256-CBC + CMS key envelope)
+    Verifies and decrypts a backup archive (AES-256-CBC + HMAC-SHA256, CMS key envelope)
     using the recovery certificate (.pfx), then optionally restores items to
     1Password vaults via the op CLI.
 
@@ -74,15 +74,16 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-# ─── Script state ──────────────────────────────────────────────────────────────
+# --- Script state --------------------------------------------------------------
 
 $script:RestoreTempDir = $null
 $script:LogPath = $null
 $script:CertImported = $false
 $script:CertThumbprint = $null
 
-# ─── Secure Temp Cleanup ──────────────────────────────────────────────────────
+# --- Secure Temp Cleanup ------------------------------------------------------
 
 function Remove-SecureTemp {
     <#
@@ -121,7 +122,7 @@ function Remove-SecureTemp {
     Remove-Item -Path $Path -Recurse -Force
 }
 
-# ─── Logging ───────────────────────────────────────────────────────────────────
+# --- Logging -------------------------------------------------------------------
 
 function Write-Log {
     param(
@@ -147,54 +148,12 @@ function Write-Log {
     }
 }
 
-# ─── op CLI helper ─────────────────────────────────────────────────────────────
+# --- op CLI helper -------------------------------------------------------------
 
-function Invoke-OpCli {
-    param(
-        [Parameter(Mandatory)]
-        [string[]]$Arguments
-    )
+# Shared op CLI helpers (Invoke-OpCli, ConvertFrom-JsonArray)
+. (Join-Path $PSScriptRoot 'OpCli.ps1')
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'op'
-    $escaped = $Arguments | ForEach-Object {
-        if ($_ -match '[\s"]') {
-            '"{0}"' -f ($_ -replace '"', '\"')
-        } else { $_ }
-    }
-    $psi.Arguments = $escaped -join ' '
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    try {
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit()
-        $exitCode = $proc.ExitCode
-    }
-    finally {
-        $proc.Dispose()
-    }
-
-    return [PSCustomObject]@{
-        Output   = $stdout
-        Error    = $stderr
-        ExitCode = $exitCode
-    }
-}
-
-function ConvertFrom-JsonArray {
-    param([Parameter(Mandatory)][string]$Json)
-    $parsed = $Json | ConvertFrom-Json
-    if ($null -eq $parsed) { return ,@() }
-    if ($parsed -is [Array]) { return ,$parsed }
-    return ,@($parsed)
-}
-
-# ─── JSON Transform for op item create ─────────────────────────────────────────
+# --- JSON Transform for op item create -----------------------------------------
 
 function ConvertTo-CreateTemplate {
     <#
@@ -236,7 +195,154 @@ function ConvertTo-CreateTemplate {
     return ($clean | ConvertTo-Json -Depth 20)
 }
 
-# ─── Validation ────────────────────────────────────────────────────────────────
+# --- Archive decryption and validation -----------------------------------------
+
+function Unprotect-BackupFile {
+    <#
+    .SYNOPSIS
+        Verifies and decrypts an archive made by Backup-1Password.ps1.
+        Returns $true when the archive has a valid HMAC, $false for a legacy
+        archive (48-byte key material, no HMAC). Throws when the HMAC is wrong.
+
+    .DESCRIPTION
+        Format: [4-byte envelope length][CMS envelope][AES ciphertext][32-byte HMAC]
+        The HMAC is checked before any byte is decrypted.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate
+    )
+
+    $fsIn = $null; $fsOut = $null; $cs = $null; $aes = $null; $decryptor = $null; $hmac = $null
+    $keyMaterial = $null; $aesKey = $null; $aesIV = $null; $macKey = $null
+    try {
+        $fsIn = [System.IO.File]::OpenRead([System.IO.Path]::GetFullPath($Path))
+
+        $lenBytes = New-Object byte[] 4
+        if ($fsIn.Read($lenBytes, 0, 4) -ne 4) { throw "File is too short. Not a BCDR archive." }
+        $envelopeLen = [BitConverter]::ToInt32($lenBytes, 0)
+        if ($envelopeLen -le 0 -or $envelopeLen -gt 32KB -or $envelopeLen -gt ($fsIn.Length - 4)) {
+            throw "Invalid envelope length: $envelopeLen. File may be corrupt or not a BCDR archive."
+        }
+
+        # Decrypt the CMS envelope to recover the keys
+        $envelopeBytes = New-Object byte[] $envelopeLen
+        if ($fsIn.Read($envelopeBytes, 0, $envelopeLen) -ne $envelopeLen) { throw "Archive is truncated." }
+        $cms = New-Object System.Security.Cryptography.Pkcs.EnvelopedCms
+        $cms.Decode($envelopeBytes)
+        $certCollection = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
+        $certCollection.Add($Certificate) | Out-Null
+        $cms.Decrypt($certCollection)
+        $keyMaterial = $cms.ContentInfo.Content
+
+        $cipherStart = 4 + $envelopeLen
+        $cipherEnd = $fsIn.Length
+        $buffer = New-Object byte[] 81920
+        $authenticated = $false
+
+        if ($keyMaterial.Length -eq 80) {
+            $cipherEnd -= 32
+            if ($cipherEnd -lt $cipherStart) { throw "Archive is truncated." }
+
+            $macKey = New-Object byte[] 32
+            [Array]::Copy($keyMaterial, 48, $macKey, 0, 32)
+            $hmac = New-Object System.Security.Cryptography.HMACSHA256(, $macKey)
+
+            $fsIn.Position = 0
+            $remaining = $cipherEnd
+            while ($remaining -gt 0) {
+                $read = $fsIn.Read($buffer, 0, [Math]::Min([long]$buffer.Length, $remaining))
+                if ($read -le 0) { throw "Archive is truncated." }
+                $null = $hmac.TransformBlock($buffer, 0, $read, $null, 0)
+                $remaining -= $read
+            }
+            $null = $hmac.TransformFinalBlock($buffer, 0, 0)
+            $expected = $hmac.Hash
+
+            $actual = New-Object byte[] 32
+            if ($fsIn.Read($actual, 0, 32) -ne 32) { throw "Archive is truncated." }
+            $diff = 0
+            for ($i = 0; $i -lt 32; $i++) { $diff = $diff -bor ($expected[$i] -bxor $actual[$i]) }
+            if ($diff -ne 0) {
+                throw "Archive failed the HMAC check: it was changed or damaged after the backup. Nothing was decrypted."
+            }
+            $authenticated = $true
+        }
+        elseif ($keyMaterial.Length -ne 48) {
+            throw "Invalid key material length: $($keyMaterial.Length). Expected 48 or 80 bytes."
+        }
+
+        $aesKey = New-Object byte[] 32
+        $aesIV = New-Object byte[] 16
+        [Array]::Copy($keyMaterial, 0, $aesKey, 0, 32)
+        [Array]::Copy($keyMaterial, 32, $aesIV, 0, 16)
+
+        $aes = [System.Security.Cryptography.Aes]::Create()
+        $aes.KeySize = 256
+        $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
+        $aes.Key = $aesKey
+        $aes.IV = $aesIV
+
+        # Write-mode CryptoStream: the read stops at $cipherEnd, before the HMAC.
+        $decryptor = $aes.CreateDecryptor()
+        $fsOut = [System.IO.File]::Create($Destination)
+        $cs = New-Object System.Security.Cryptography.CryptoStream($fsOut, $decryptor, [System.Security.Cryptography.CryptoStreamMode]::Write)
+        $fsIn.Position = $cipherStart
+        $remaining = $cipherEnd - $cipherStart
+        while ($remaining -gt 0) {
+            $read = $fsIn.Read($buffer, 0, [Math]::Min([long]$buffer.Length, $remaining))
+            if ($read -le 0) { throw "Archive is truncated." }
+            $cs.Write($buffer, 0, $read)
+            $remaining -= $read
+        }
+        $cs.FlushFinalBlock()
+
+        return $authenticated
+    }
+    finally {
+        if ($cs) { $cs.Dispose() }
+        if ($fsOut) { $fsOut.Dispose() }
+        if ($fsIn) { $fsIn.Dispose() }
+        if ($decryptor) { $decryptor.Dispose() }
+        if ($hmac) { $hmac.Dispose() }
+        if ($aes) { $aes.Dispose() }
+        # Zero key material
+        foreach ($k in @($keyMaterial, $aesKey, $aesIV, $macKey)) {
+            if ($k) { [Array]::Clear($k, 0, $k.Length) }
+        }
+    }
+}
+
+function Assert-SafeZip {
+    <#
+    .SYNOPSIS
+        Throws when a zip entry would extract outside the destination (zip-slip).
+        Runs before extraction: a check after it cannot see a file that escaped.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$ZipPath,
+        [Parameter(Mandatory)][string]$Destination
+    )
+
+    $sep  = [System.IO.Path]::DirectorySeparatorChar
+    $root = [System.IO.Path]::GetFullPath($Destination).TrimEnd($sep) + $sep
+    $zip  = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $target = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($root, $entry.FullName))
+            if (-not $target.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Zip-slip detected: entry '$($entry.FullName)' resolves outside the output directory. Archive may be tampered."
+            }
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
+}
+
+# --- Validation ----------------------------------------------------------------
 
 if (-not (Test-Path $ArchivePath)) {
     throw "Archive not found: $ArchivePath"
@@ -285,7 +391,7 @@ New-Item -ItemType Directory -Path $script:RestoreTempDir -Force | Out-Null
 
 $exitCode = 0
 try {
-    # ─── Load Certificate ──────────────────────────────────────────────────────
+    # --- Load Certificate ------------------------------------------------------
 
     Write-Host "`n1Password BCDR -- Restore" -ForegroundColor Cyan
     Write-Host ("=" * 50)
@@ -323,110 +429,48 @@ try {
         $store.Close()
     }
 
-    # ─── Decrypt (hybrid AES+CMS) ─────────────────────────────────────────────
+    # --- Decrypt (hybrid AES+CMS) ---------------------------------------------
 
     $zipPath = Join-Path $script:RestoreTempDir "backup.zip"
 
     Write-Host "Decrypting archive..."
     Write-Log "Decrypting: $ArchivePath"
 
-    $fsIn = $null
-    $fsOut = $null
-    $cs = $null
-    $aes = $null
-    $decryptor = $null
-    $keyMaterial = $null
-    $aesKey = $null
-    $aesIV = $null
-    try {
-        $fsIn = [System.IO.File]::OpenRead([System.IO.Path]::GetFullPath($ArchivePath))
-
-        # Read CMS envelope length
-        $lenBytes = New-Object byte[] 4
-        $null = $fsIn.Read($lenBytes, 0, 4)
-        $envelopeLen = [BitConverter]::ToInt32($lenBytes, 0)
-
-        if ($envelopeLen -le 0 -or $envelopeLen -gt 10MB) {
-            throw "Invalid envelope length: $envelopeLen. File may be corrupt or not a BCDR archive."
+    # The sidecar hash finds a damaged file. It is not a tamper check.
+    $sidecar = "$ArchivePath.sha256"
+    if (Test-Path $sidecar) {
+        $expectedHash = ((Get-Content $sidecar -Raw) -split '\s+')[0]
+        if ((Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash -ne $expectedHash) {
+            throw "Archive does not match its .sha256 file. The file is damaged or changed."
         }
-
-        # Read and decrypt CMS envelope to recover AES key+IV
-        $envelopeBytes = New-Object byte[] $envelopeLen
-        $null = $fsIn.Read($envelopeBytes, 0, $envelopeLen)
-
-        $cms = New-Object System.Security.Cryptography.Pkcs.EnvelopedCms
-        $cms.Decode($envelopeBytes)
-        $certCollection = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
-        $certCollection.Add($cert) | Out-Null
-        $cms.Decrypt($certCollection)
-
-        $keyMaterial = $cms.ContentInfo.Content
-        if ($keyMaterial.Length -ne 48) {
-            throw "Invalid key material length: $($keyMaterial.Length). Expected 48 bytes."
-        }
-
-        $aesKey = New-Object byte[] 32
-        $aesIV = New-Object byte[] 16
-        [Array]::Copy($keyMaterial, 0, $aesKey, 0, 32)
-        [Array]::Copy($keyMaterial, 32, $aesIV, 0, 16)
-
-        # Stream-decrypt the AES ciphertext
-        $aes = New-Object System.Security.Cryptography.AesManaged
-        $aes.KeySize = 256
-        $aes.Mode = [System.Security.Cryptography.CipherMode]::CBC
-        $aes.Padding = [System.Security.Cryptography.PaddingMode]::PKCS7
-        $aes.Key = $aesKey
-        $aes.IV = $aesIV
-
-        $decryptor = $aes.CreateDecryptor()
-        $cs = New-Object System.Security.Cryptography.CryptoStream($fsIn, $decryptor, [System.Security.Cryptography.CryptoStreamMode]::Read)
-        $fsOut = [System.IO.File]::Create($zipPath)
-
-        $buffer = New-Object byte[] 81920
-        while ($true) {
-            $read = $cs.Read($buffer, 0, $buffer.Length)
-            if ($read -le 0) { break }
-            $fsOut.Write($buffer, 0, $read)
-        }
-
-        Write-Host "  Decryption successful." -ForegroundColor Green
-        Write-Log "Decryption successful"
-    }
-    finally {
-        if ($fsOut) { $fsOut.Dispose() }
-        if ($cs) { $cs.Dispose() }
-        if ($fsIn) { $fsIn.Dispose() }
-        if ($decryptor) { $decryptor.Dispose() }
-        if ($aes) { $aes.Dispose() }
-        # Zero key material
-        if ($keyMaterial) { [Array]::Clear($keyMaterial, 0, $keyMaterial.Length) }
-        if ($aesKey) { [Array]::Clear($aesKey, 0, $aesKey.Length) }
-        if ($aesIV) { [Array]::Clear($aesIV, 0, $aesIV.Length) }
+        Write-Log "SHA-256 sidecar verified"
     }
 
-    # ─── Extract ───────────────────────────────────────────────────────────────
+    $authenticated = Unprotect-BackupFile -Path $ArchivePath -Destination $zipPath -Certificate $cert
+    if ($authenticated) {
+        Write-Host "  HMAC verified. Decryption successful." -ForegroundColor Green
+        Write-Log "HMAC verified, decryption successful"
+    }
+    else {
+        Write-Log "Legacy archive (v1.1.0 or older): it has no HMAC, so a changed archive cannot be detected." -Level WARN
+        Write-Host "  Decryption successful (legacy archive, no HMAC)." -ForegroundColor Yellow
+    }
+
+    # --- Extract ---------------------------------------------------------------
 
     Write-Host "Extracting to: $OutputPath"
     Write-Log "Extracting to: $OutputPath"
+    Assert-SafeZip -ZipPath $zipPath -Destination $OutputPath
     Expand-Archive -Path $zipPath -DestinationPath $OutputPath -Force
 
-    # Zip-slip validation: ensure no extracted file escapes the output directory
-    $resolvedOutput = [System.IO.Path]::GetFullPath($OutputPath).TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
-    Get-ChildItem -Path $OutputPath -Recurse -Force | ForEach-Object {
-        $resolvedItem = [System.IO.Path]::GetFullPath($_.FullName)
-        if (-not $resolvedItem.StartsWith($resolvedOutput, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Zip-slip detected: entry '$($_.FullName)' resolves outside output directory. Archive may be tampered."
-        }
-    }
-
-    # ─── Read Manifest ─────────────────────────────────────────────────────────
+    # --- Read Manifest ---------------------------------------------------------
 
     $manifestPath = Join-Path $OutputPath 'manifest.json'
     if (-not (Test-Path $manifestPath)) {
         throw "Manifest not found in backup. Archive may be corrupt."
     }
 
-    $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+    $manifest = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 
     Write-Host "`nBackup Details:" -ForegroundColor Green
     Write-Host "  Timestamp : $($manifest.BackupTimestamp)"
@@ -437,11 +481,16 @@ try {
     Write-Host ""
     Write-Log "Backup: $($manifest.BackupTimestamp) from $($manifest.HostName) -- $($manifest.VaultCount) vaults, $($manifest.TotalItems) items"
 
+    if ($manifest.PSObject.Properties['FailureCount'] -and $manifest.FailureCount -gt 0) {
+        Write-Host "  WARNING: this backup is INCOMPLETE: $($manifest.FailureCount) export failure(s)." -ForegroundColor Red
+        Write-Log "Backup is incomplete: $($manifest.FailureCount) export failure(s)" -Level WARN
+    }
+
     foreach ($v in $manifest.Vaults) {
         Write-Host "  [$($v.Name)] $($v.ItemCount) items, $($v.DocumentCount) documents"
     }
 
-    # ─── Extract Only Mode ─────────────────────────────────────────────────────
+    # --- Extract Only Mode -----------------------------------------------------
 
     if (-not $Restore) {
         Write-Host "`nExtraction complete. Files available at:" -ForegroundColor Green
@@ -452,7 +501,7 @@ try {
         # Fall through to finally for cleanup
     }
 
-    # ─── Restore Mode ─────────────────────────────────────────────────────────
+    # --- Restore Mode ---------------------------------------------------------
 
     if ($Restore) {
         Write-Host "`nRESTORE MODE" -ForegroundColor Red
@@ -487,17 +536,18 @@ try {
     if ($Restore) {
         # Cache vault list (one API call instead of N)
         $vaultListResult = Invoke-OpCli @('vault', 'list', '--format', 'json')
-        $existingVaults = @()
-        if ($vaultListResult.ExitCode -eq 0) {
-            $existingVaults = ConvertFrom-JsonArray -Json $vaultListResult.Output
+        if ($vaultListResult.ExitCode -ne 0) {
+            # With no list, each vault looks absent and is created a second time.
+            throw "Failed to list vaults: $($vaultListResult.Error)"
         }
+        $existingVaults = ConvertFrom-JsonArray -Json $vaultListResult.Output
 
         $vaultsDir = Join-Path $OutputPath 'vaults'
         $restored = 0
         $failed = 0
 
         foreach ($vaultDir in (Get-ChildItem -Path $vaultsDir -Directory)) {
-            $vaultMeta = Get-Content (Join-Path $vaultDir.FullName 'vault.json') -Raw | ConvertFrom-Json
+            $vaultMeta = Get-Content (Join-Path $vaultDir.FullName 'vault.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             $vaultTarget = $vaultMeta.name
             if ($TargetVault) { $vaultTarget = $TargetVault }
 
@@ -527,7 +577,7 @@ try {
             foreach ($itemFile in (Get-ChildItem -Path $itemsDir -Filter '*.json')) {
                 $templateFile = $null
                 try {
-                    $itemJson = Get-Content $itemFile.FullName -Raw
+                    $itemJson = Get-Content $itemFile.FullName -Raw -Encoding UTF8
                     $item = $itemJson | ConvertFrom-Json
 
                     # Documents need special handling

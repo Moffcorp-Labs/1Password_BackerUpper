@@ -72,7 +72,8 @@ Remove-Item restore_* -Recurse -Force
 ## Manual Decrypt (Without Scripts)
 
 If the restore script is unavailable, you can decrypt with raw PowerShell.
-The archive uses hybrid encryption: AES-256-CBC for data, CMS/PKCS#7 for the key.
+The archive is `[4-byte envelope length][CMS envelope][AES-256-CBC data][32-byte HMAC-SHA256]`.
+The CMS envelope holds the AES key, the IV and the HMAC key.
 
 ```powershell
 Add-Type -AssemblyName System.Security
@@ -105,17 +106,27 @@ $cms.Decode($envBytes)
 $certs = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
 $certs.Add($cert) | Out-Null
 $cms.Decrypt($certs)
-$km = $cms.ContentInfo.Content  # 48 bytes: 32 key + 16 IV
+$km = $cms.ContentInfo.Content  # 80 bytes: 32 AES key + 16 IV + 32 HMAC key
+$fsIn.Dispose()                 # (48 bytes in archives of v1.1.0 or older: no HMAC)
 
-# Stream-decrypt AES data to zip
-$aes = New-Object System.Security.Cryptography.AesManaged
-$aes.Key = $km[0..31]
-$aes.IV = $km[32..47]
-$dec = $aes.CreateDecryptor()
-$cs = New-Object System.Security.Cryptography.CryptoStream($fsIn, $dec, 'Read')
-$fsOut = [System.IO.File]::Create($zipPath)
-$cs.CopyTo($fsOut)
-$fsOut.Dispose(); $cs.Dispose(); $fsIn.Dispose(); $aes.Dispose()
+# Check the HMAC, then decrypt. This loads the archive into memory.
+$all = [System.IO.File]::ReadAllBytes($archivePath)
+$start = 4 + $envLen
+$end = $all.Length
+if ($km.Length -eq 80) {
+    $end -= 32
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256(, [byte[]]$km[48..79])
+    $tag = $hmac.ComputeHash($all, 0, $end)
+    if ([BitConverter]::ToString($tag) -ne [BitConverter]::ToString($all, $end, 32)) {
+        throw "HMAC check failed: the archive was changed or damaged."
+    }
+}
+$aes = [System.Security.Cryptography.Aes]::Create()
+$aes.Key = [byte[]]$km[0..31]
+$aes.IV = [byte[]]$km[32..47]
+$zipBytes = $aes.CreateDecryptor().TransformFinalBlock($all, $start, $end - $start)
+[System.IO.File]::WriteAllBytes($zipPath, $zipBytes)
+$aes.Dispose()
 
 # Extract
 Expand-Archive -Path $zipPath -DestinationPath "C:\temp\restored"

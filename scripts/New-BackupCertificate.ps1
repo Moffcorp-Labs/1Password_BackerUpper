@@ -57,7 +57,7 @@ $cert = $null
 $thumbprint = $null
 
 try {
-    # ─── Generate Certificate ──────────────────────────────────────────────────
+    # --- Generate Certificate --------------------------------------------------
 
     Write-Host "`nGenerating $KeyLength-bit RSA Document Encryption certificate..."
 
@@ -81,7 +81,7 @@ try {
     Write-Host "  Expires    : $($cert.NotAfter.ToString('yyyy-MM-dd'))"
     Write-Host "  Key Size   : $KeyLength bit"
 
-    # ─── Export Private Key (.pfx) ─────────────────────────────────────────────
+    # --- Export Private Key (.pfx) ---------------------------------------------
 
     $pfxPath = Join-Path $ExportPath "BCDR_1PW_Backup_Key.pfx"
     $cerPath = Join-Path $ExportPath "BCDR_1PW_Backup_Cert.cer"
@@ -107,23 +107,30 @@ try {
         $plain2 = $null
     }
 
-    Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pfxPassword | Out-Null
+    $pfxParams = @{ Cert = $cert; FilePath = $pfxPath; Password = $pfxPassword }
+    # AES-256 for the .pfx where Windows has it (Windows 10 1809 / Server 2019). The default is 3DES.
+    if ((Get-Command Export-PfxCertificate).Parameters.ContainsKey('CryptoAlgorithmOption')) {
+        $pfxParams.CryptoAlgorithmOption = 'AES256_SHA256'
+    }
+    Export-PfxCertificate @pfxParams | Out-Null
     Write-Host "  Exported: $pfxPath" -ForegroundColor Green
 
     # Dispose SecureStrings
     $pfxPassword.Dispose()
     $pfxPasswordConfirm.Dispose()
 
-    # ─── Export Public Certificate (.cer) ──────────────────────────────────────
+    # --- Export Public Certificate (.cer) --------------------------------------
 
     Write-Host "Exporting public certificate (.cer)..."
     Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
     Write-Host "  Exported: $cerPath" -ForegroundColor Green
 
-    # ─── Remove Private Key from Store ─────────────────────────────────────────
+    # --- Remove Private Key from Store -----------------------------------------
 
     Write-Host "`nRemoving private key from certificate store..."
-    Remove-Item "$CertStoreLocation\$thumbprint" -Force
+    # -DeleteKey also deletes the key file. Without it the private key stays on
+    # this disk, and the backup host can still decrypt its own archives.
+    Remove-Item "$CertStoreLocation\$thumbprint" -DeleteKey -Force
 
     # Re-import public cert only (no private key)
     Import-Certificate -FilePath $cerPath -CertStoreLocation $CertStoreLocation | Out-Null
@@ -138,7 +145,7 @@ try {
         Write-Host "  Confirmed: No private key in store." -ForegroundColor Green
     }
 
-    # ─── Summary ───────────────────────────────────────────────────────────────
+    # --- Summary ---------------------------------------------------------------
 
     Write-Host ("`n" + ("=" * 55)) -ForegroundColor Cyan
     Write-Host "Certificate Thumbprint (for backup-config.json):" -ForegroundColor Yellow
@@ -167,7 +174,7 @@ try {
 catch {
     # Clean up cert from store on any failure
     if ($thumbprint) {
-        Remove-Item "$CertStoreLocation\$thumbprint" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$CertStoreLocation\$thumbprint" -DeleteKey -Force -ErrorAction SilentlyContinue
     }
     throw
 }
