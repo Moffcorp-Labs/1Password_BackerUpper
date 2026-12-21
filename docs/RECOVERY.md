@@ -1,190 +1,51 @@
-# Recovery Runbook -- 1Password BCDR Restore
+# Recovery Runbook
 
-## When to Use This
-
-- 1Password account compromise or lockout
-- Accidental vault or item deletion
-- Compliance/audit data retrieval
-- Migration to a new 1Password account
-- Disaster recovery testing
+This runbook is for archives of version 2 (`.tar.gz.age`). For archives of version 1 (`.zip.cms`), use `docs/RECOVERY.md` on the [`v1-powershell`](https://github.com/Moffcorp-Labs/1Password_BackerUpper/tree/v1-powershell) branch.
 
 ## What You Need
 
-1. **Encrypted backup file**: `BCDR_1PW_<timestamp>.zip.cms` from the backup location
-2. **PFX certificate file**: `BCDR_1PW_Backup_Key.pfx` retrieved from physical safe
-3. **PFX password**: Stored alongside the .pfx in the physical safe
-4. **A Windows machine with**: PowerShell 5.1+ and `op` CLI (for full restore), or just PowerShell (for extract-only)
+1. **The archive:** `BCDR_1PW_<timestamp>.tar.gz.age` from the backup folder.
+2. **The recovery key:** the `age` private key from the physical safe. It starts with `AGE-SECRET-KEY-`.
+3. **A trusted computer** with [`age`](https://age-encryption.org) and `tar`. BackerUpper and 1Password are not necessary.
 
-## Option A: Extract and Review (No 1Password Needed)
+## Decrypt and Extract
 
-Use this to inspect backup contents without restoring to 1Password.
+1. Type the recovery key into a file `recovery-key.txt`.
+2. Run:
 
-```powershell
-# 1. Copy the .pfx from physical safe to the machine
+   ```bash
+   mkdir restore && age -d -i recovery-key.txt BCDR_1PW_20261221_020000.tar.gz.age | tar -xz -C restore
+   ```
 
-# 2. Decrypt and extract (will prompt for PFX password)
-.\scripts\Restore-1Password.ps1 `
-    -ArchivePath "C:\Backups\1Password\BCDR_1PW_20260309_020000.zip.cms" `
-    -PfxPath ".\BCDR_1PW_Backup_Key.pfx"
+   `age` checks the archive while it decrypts. If the archive was changed or damaged, `age` stops with an error. Do not use a partial result.
 
-# 3. Browse extracted data
-#    restore_<timestamp>/
-#      manifest.json          -- backup metadata
-#      vaults/<id>/
-#        vault.json           -- vault metadata
-#        items/<id>.json      -- individual items (full JSON)
-#        documents/<id>/      -- binary document files
-#        attachments/<item-id>/<file-id>/  -- files attached to other items
-
-# 4. Securely delete PFX and extracted data when done
-Remove-Item .\BCDR_1PW_Backup_Key.pfx -Force
-Remove-Item restore_* -Recurse -Force
-```
-
-## Option B: Full Restore to 1Password
-
-Use this in a DR scenario to recreate items in 1Password.
-
-```powershell
-# 1. Copy the .pfx from physical safe to the machine
-
-# 2. Authenticate to 1Password (interactive sign-in, NOT service account)
-op signin
-
-# 3. Restore to original vaults (will prompt for PFX password)
-.\scripts\Restore-1Password.ps1 `
-    -ArchivePath "C:\Backups\1Password\BCDR_1PW_20260309_020000.zip.cms" `
-    -PfxPath ".\BCDR_1PW_Backup_Key.pfx" `
-    -Restore
-
-# 4. Or restore everything into a single recovery vault
-.\scripts\Restore-1Password.ps1 `
-    -ArchivePath "C:\Backups\1Password\BCDR_1PW_20260309_020000.zip.cms" `
-    -PfxPath ".\BCDR_1PW_Backup_Key.pfx" `
-    -Restore `
-    -TargetVault "DR-Recovery"
-
-# 5. Securely clean up
-Remove-Item .\BCDR_1PW_Backup_Key.pfx -Force
-Remove-Item restore_* -Recurse -Force
-```
-
-## Manual Decrypt (Without Scripts)
-
-If the restore script is unavailable, you can decrypt with raw PowerShell.
-The archive is `[4-byte envelope length][CMS envelope][AES-256-CBC data][32-byte HMAC-SHA256]`.
-The CMS envelope holds the AES key, the IV and the HMAC key.
-
-```powershell
-Add-Type -AssemblyName System.Security
-
-# Load PFX
-$pfxPassword = Read-Host -AsSecureString "PFX Password"
-$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
-    "C:\path\to\BCDR_1PW_Backup_Key.pfx",
-    $pfxPassword,
-    [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
-)
-# .NET Framework requires the cert in a store for CMS decryption (CAPI layer)
-$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My','CurrentUser')
-$store.Open('ReadWrite'); $store.Add($cert); $store.Close()
-
-$archivePath = "C:\Backups\BCDR_1PW_20260309_020000.zip.cms"
-$zipPath = "C:\temp\backup.zip"
-
-# Open archive and read CMS key envelope
-$fsIn = [System.IO.File]::OpenRead($archivePath)
-$lenBytes = New-Object byte[] 4
-$null = $fsIn.Read($lenBytes, 0, 4)
-$envLen = [BitConverter]::ToInt32($lenBytes, 0)
-$envBytes = New-Object byte[] $envLen
-$null = $fsIn.Read($envBytes, 0, $envLen)
-
-# Decrypt CMS envelope to get AES key+IV
-$cms = New-Object System.Security.Cryptography.Pkcs.EnvelopedCms
-$cms.Decode($envBytes)
-$certs = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
-$certs.Add($cert) | Out-Null
-$cms.Decrypt($certs)
-$km = $cms.ContentInfo.Content  # 80 bytes: 32 AES key + 16 IV + 32 HMAC key
-$fsIn.Dispose()                 # (48 bytes in archives of v1.1.0 or older: no HMAC)
-
-# Check the HMAC, then decrypt. This loads the archive into memory.
-$all = [System.IO.File]::ReadAllBytes($archivePath)
-$start = 4 + $envLen
-$end = $all.Length
-if ($km.Length -eq 80) {
-    $end -= 32
-    $hmac = New-Object System.Security.Cryptography.HMACSHA256(, [byte[]]$km[48..79])
-    $tag = $hmac.ComputeHash($all, 0, $end)
-    if ([BitConverter]::ToString($tag) -ne [BitConverter]::ToString($all, $end, 32)) {
-        throw "HMAC check failed: the archive was changed or damaged."
-    }
-}
-$aes = [System.Security.Cryptography.Aes]::Create()
-$aes.Key = [byte[]]$km[0..31]
-$aes.IV = [byte[]]$km[32..47]
-$zipBytes = $aes.CreateDecryptor().TransformFinalBlock($all, $start, $end - $start)
-[System.IO.File]::WriteAllBytes($zipPath, $zipBytes)
-$aes.Dispose()
-
-# Extract
-Expand-Archive -Path $zipPath -DestinationPath "C:\temp\restored"
-
-# Browse JSON
-Get-ChildItem "C:\temp\restored\vaults" -Recurse
-
-# Clean up: remove cert from store when done
-$store.Open('ReadWrite'); $store.Remove($cert); $store.Close()
-```
-
-## Backup Contents Structure
+## What Is in the Archive
 
 ```
-manifest.json
-├── BackupTimestamp    -- ISO 8601 timestamp
-├── OpCliVersion      -- op CLI version used
-├── HostName          -- machine that ran the backup
-├── VaultCount        -- number of vaults
-├── TotalItems        -- total items across all vaults
-├── TotalDocuments    -- total document files
-├── TotalAttachments  -- total files attached to non-document items
-├── FailureCount      -- export failures; not 0 means the backup is incomplete
-└── Vaults[]          -- per-vault breakdown
-
-vaults/<vault-id>/
-├── vault.json        -- vault name, ID, metadata
-├── items/
-│   └── <item-id>.json  -- full item export (all fields, passwords, notes)
-└── documents/
-    └── <item-id>/
-        └── <filename>  -- binary document file
-└── attachments/
-    └── <item-id>/<file-id>/
-        └── <filename>  -- file attached to a non-document item
+manifest.json                                   -- counts, op version, failures
+vaults/<vault-id>/vault.json                    -- vault name and metadata
+vaults/<vault-id>/items/<item-id>.json          -- one item, as `op item get --format json` gives it
+vaults/<vault-id>/documents/<item-id>/<title>   -- the file of a Document item
+vaults/<vault-id>/attachments/<item-id>/<file-id>/<name>  -- a file attached to another item
 ```
 
-`-Restore` does not re-attach the files in `attachments/`: add them to the restored items by hand. Archived items are in the backup and `-Restore` creates them as normal items.
+**Check `failures` in `manifest.json` first.** If it is not 0, the backup was incomplete: use an older archive for the missing data.
 
-## Post-Restore Verification
+## Put Data Back into 1Password
 
-After restoring, verify:
+Version 2 does not have an automatic restore. Use the JSON as the source and create the items in the 1Password app, or with the `op` CLI (`op item create --template <file>`, `op document create <file>`). Archived items come back as normal items.
 
-- [ ] `FailureCount` in `manifest.json` is 0
-- [ ] Expected number of vaults present
-- [ ] Spot-check critical items (admin credentials, API keys)
-- [ ] Document files open correctly
-- [ ] Restore log reviewed for any failed items
-- [ ] .pfx file securely deleted from the restore machine
-- [ ] Extracted backup directory securely deleted
+## After the Recovery
 
-## DR Test Schedule
+- [ ] Delete `recovery-key.txt` and the `restore` folder from the computer.
+- [ ] Put the printed recovery key back in the safe.
 
-Test the full restore process at least **quarterly**:
+## Recovery Test
 
-1. Pull the .pfx and password from the physical safe
-2. Restore the latest backup to a test vault (`-TargetVault "DR-Test"`)
-3. Verify item integrity
-4. Delete the test vault in 1Password
-5. Return the .pfx to the safe, delete from machine
-6. Document the test result and date
+Do this test each quarter:
+
+1. Take the latest archive and the recovery key.
+2. Decrypt and extract on a computer that is not the backup host.
+3. Check that `failures` is 0 and that the vault and item counts in `manifest.json` are as you expect.
+4. Open one document and one attachment.
+5. Delete the extracted data and record the date of the test.

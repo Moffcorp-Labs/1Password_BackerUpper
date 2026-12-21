@@ -3,12 +3,10 @@
 
 ## Test plan
 <!-- How to verify this change works -->
-- [ ] Tested on PowerShell 5.1
-- [ ] Tested on PowerShell 7+
+- [ ] `go vet` and `go test` pass
+- [ ] The image builds
 
 ## Checklist
-- [ ] No non-ASCII characters in `.ps1` files
-- [ ] `@()` wrapping on all `Get-ChildItem` results that use `.Count`
-- [ ] `ConvertFrom-JsonArray` used instead of `@(... | ConvertFrom-Json)`
+- [ ] No title, value or file content in a log
 - [ ] No hardcoded secrets, paths, or org-specific references
 - [ ] Updated docs if behavior changed

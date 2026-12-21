@@ -1,0 +1,21 @@
+# Run one backup:  docker compose run --rm backup
+services:
+  backup:
+    build: .
+    image: backerupper:alpha
+    # backerupper.env holds OP_SERVICE_ACCOUNT_TOKEN and AGE_RECIPIENT. Do not commit it.
+    env_file: backerupper.env
+    volumes:
+      # For a host folder or a network share, use a path here in place of
+      # "backups" and make it writable by user ID 65532.
+      - backups:/backup
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  backups:

@@ -1,187 +1,120 @@
 # 1Password BackerUpper
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-blue.svg)](https://docs.microsoft.com/en-us/powershell/)
 
-Automated BCDR backup solution for 1Password Business. Exports all vaults via the `op` CLI, encrypts with hybrid AES-256 + CMS certificates, and runs on a Windows Scheduled Task. **Zero third-party dependencies** beyond the 1Password CLI.
+> **Version 2 is an ALPHA.** It is not tested against a real 1Password account yet. Do not use it as your only backup.
+> The PowerShell version for Windows (version 1) is on the [`v1-powershell`](https://github.com/Moffcorp-Labs/1Password_BackerUpper/tree/v1-powershell) branch. It gets security fixes only.
+
+A container that backs up every 1Password vault a service account can read to one encrypted archive, then exits.
 
 ## How It Works
 
 ```
-Windows Scheduled Task (daily @ 2AM)
-  └─ Backup-1Password.ps1
-       ├─ Authenticates via service account token (DPAPI encrypted)
-       ├─ Exports all accessible vaults as JSON + document files + attachments
-       │    (archived items included; any export failure gives exit code 2)
-       ├─ Compresses with Compress-Archive (.zip)
-       ├─ Encrypts with AES-256-CBC (streaming) + CMS key envelope
-       ├─ Writes BCDR_1PW_<timestamp>.zip.cms + .sha256 sidecar
-       ├─ Prunes backups beyond retention window
-       └─ Secure-wipes temp files
+your scheduler (cron, compose, Kubernetes CronJob)
+  └─ backerupper container
+       ├─ reads vaults, items (archived items included), documents and attachments with the op CLI
+       ├─ streams them through tar → gzip → age encryption, in memory
+       ├─ writes /backup/BCDR_1PW_<UTC timestamp>.tar.gz.age
+       ├─ prunes archives older than the retention window (only after a complete backup)
+       └─ exits with 0 (complete), 1 (no backup) or 2 (incomplete backup)
 ```
 
-**Encryption**: A random AES-256 key encrypts the archive data via `CryptoStream` (constant memory, no size limit), and an HMAC-SHA256 over the result lets the restore reject a changed archive before it decrypts a byte. The AES and HMAC keys are then wrapped in a CMS/PKCS#7 envelope (AES-256) using the backup certificate's public key. Only the `.pfx` private key (stored in a physical safe) can decrypt.
-
-## Prerequisites
-
-| Dependency | Version | Install |
-|---|---|---|
-| Windows | 10+ / Server 2019+ | -- |
-| PowerShell | 5.1+ or 7+ | Built-in / `winget install Microsoft.PowerShell` |
-| 1Password CLI | 2.x | `winget install AgileBits.1Password.CLI` |
-| 1Password Business | -- | Admin access for service account setup |
-| .NET Framework | 4.5+ | Built-in |
+- **No plaintext on disk.** The export goes directly into the encrypted stream.
+- **The container cannot decrypt its own archives.** It holds only the `age` public key. The private key stays in your safe.
+- **No software of ours is necessary to recover.** The standard `age` and `tar` tools open an archive. See [docs/RECOVERY.md](docs/RECOVERY.md).
 
 ## Quick Start
 
-```powershell
-git clone https://github.com/Moffcorp-Labs/1Password_BackerUpper.git
-cd 1Password_BackerUpper
+You need Docker with Compose on the backup host, and [`age`](https://age-encryption.org) on a trusted computer.
 
-# 1. Generate encryption certificate (prints .pfx for physical safe)
-.\scripts\New-BackupCertificate.ps1
+1. **Make the recovery key** on the trusted computer, not on the backup host:
 
-# 2. Create config with your thumbprint and backup path
-Copy-Item config\backup-config.example.json config\backup-config.json
-# Edit config\backup-config.json -- set CertificateThumbprint and BackupPath
+   ```bash
+   age-keygen -o recovery-key.txt
+   ```
 
-# 3. Store the 1Password service account token (DPAPI encrypted)
-.\scripts\Initialize-Credential.ps1
+   The command prints the public key (`age1...`); `age-keygen -y recovery-key.txt` prints it again. Print `recovery-key.txt`, put it in a physical safe, then delete the file.
 
-# 4. Validate everything
-.\scripts\Backup-1Password.ps1 -DryRun -Verbose
+2. **Create a 1Password service account** with read access to each vault. See [docs/SERVICE-ACCOUNT-SETUP.md](docs/SERVICE-ACCOUNT-SETUP.md).
 
-# 5. Run first backup
-.\scripts\Backup-1Password.ps1 -Verbose
+3. **On the backup host, clone this repository and create the file `backerupper.env`** in it, with these two lines. Then run `chmod 600 backerupper.env`.
 
-# 6. Install daily scheduled task (requires Administrator)
-.\scripts\Install-ScheduledTask.ps1
-```
+   ```
+   OP_SERVICE_ACCOUNT_TOKEN=ops_your_token
+   AGE_RECIPIENT=age1your_public_key
+   ```
 
-See [docs/SETUP.md](docs/SETUP.md) for the full 10-step walkthrough.
+4. **Check the setup.** This tests the token, the key and the backup folder, and lists each vault the backup will cover. It makes no backup:
 
-## Repository Structure
+   ```bash
+   docker compose run --rm backup check
+   ```
 
-```
-1Password_BackerUpper/
-├── config/
-│   └── backup-config.example.json      # Config template (copy and fill in)
-├── scripts/
-│   ├── Backup-1Password.ps1            # Main backup script
-│   ├── Restore-1Password.ps1           # Decrypt + restore from backup
-│   ├── New-BackupCertificate.ps1       # One-time certificate generation
-│   ├── Initialize-Credential.ps1       # One-time service account token storage
-│   ├── Install-ScheduledTask.ps1       # Windows Task Scheduler setup
-│   ├── Sync-VaultAccess.ps1            # Auto-detect + fix service account vault gaps
-│   ├── Test-VaultCoverage.ps1          # Audit which vaults are being backed up
-│   └── OpCli.ps1                       # Shared op CLI helper (loaded by the other scripts)
-├── tests/
-│   └── Run-Tests.ps1                   # Tests with a fake op CLI (PowerShell 5.1 and 7)
-├── docs/
-│   ├── SETUP.md                        # Full setup guide
-│   ├── RECOVERY.md                     # Restore runbook (extract-only or full)
-│   └── SERVICE-ACCOUNT-SETUP.md        # 1Password service account creation + SOP
-├── CHANGELOG.md                        # Release history
-├── CONTRIBUTING.md                     # How to contribute
-├── SECURITY.md                         # Vulnerability reporting
-├── LICENSE                             # MIT License
-└── README.md
-```
+   The first run builds the image. Compare the list with the vaults of your account: a vault that is not in the list is not backed up.
+
+5. **Run a backup**, then show its exit code:
+
+   ```bash
+   docker compose run --rm backup; echo "exit code: $?"
+   ```
+
+   A complete backup ends with a log line `"msg":"archive written"` and exit code 0.
+
+6. **Schedule it** with the scheduler you already have. For cron: `0 2 * * * cd /path/to/1Password_BackerUpper && docker compose run --rm backup`. Alert on each exit code that is not 0.
+
+Archives go to the Docker volume `backups`. For a real deployment, change the volume in [compose.yaml](compose.yaml) to a folder or a network share that is not on the backup host's own disk, and make it writable by user ID 65532.
 
 ## Configuration
 
-`config/backup-config.json`:
+| Variable | Default | Description |
+|---|---|---|
+| `OP_SERVICE_ACCOUNT_TOKEN` | | The service account token. |
+| `OP_SERVICE_ACCOUNT_TOKEN_FILE` | | Path of a file that holds the token, for Kubernetes or Swarm secrets. Used when the variable above is empty. |
+| `AGE_RECIPIENT` | required | The `age` public key. One or more, one key on each line. |
+| `BACKUP_DIR` | `/backup` | Where archives go. |
+| `RETENTION_DAYS` | `7` | Archives older than this are removed after a complete backup. |
 
-```json
-{
-  "BackupPath": "C:\\Backups\\1Password",
-  "CertificateThumbprint": "ABCDEF1234567890ABCDEF1234567890ABCDEF12",
-  "RetentionDays": 7,
-  "LogLevel": "INFO",
-  "RateLimitDelayMs": 100
-}
-```
+## Exit Codes
 
-| Field | Description |
-|---|---|
-| `BackupPath` | Where encrypted `.zip.cms` archives are stored |
-| `CertificateThumbprint` | 40-char hex thumbprint from `New-BackupCertificate.ps1` |
-| `RetentionDays` | Number of daily backups to keep (default: 7) |
-| `RateLimitDelayMs` | Delay between `op` CLI calls to avoid rate limiting |
+`check` exits with 0 (the setup is correct) or 1. A backup exits with:
 
-## Backup Output
+| Code | Meaning | What to do |
+|---|---|---|
+| 0 | Complete backup. | Nothing. |
+| 2 | Incomplete backup: one or more vaults, items or files failed. The archive is kept and no old archive is pruned. | Read the log lines with `"level":"ERROR"`. |
+| 1 | No backup. No archive was written. | Read the log. Check the token and the configuration. |
 
-Each run produces:
-
-```
-C:\Backups\1Password\
-├── BCDR_1PW_20260309_020000.zip.cms        # Encrypted archive
-├── BCDR_1PW_20260309_020000.zip.cms.sha256 # Integrity hash
-└── logs\
-    └── backup_20260309_020000.log          # Run log
-```
-
-## Restore
-
-**Extract only** (review contents without restoring to 1Password):
-
-```powershell
-.\scripts\Restore-1Password.ps1 `
-    -ArchivePath "C:\Backups\1Password\BCDR_1PW_20260309_020000.zip.cms" `
-    -PfxPath ".\BCDR_1PW_Backup_Key.pfx"
-```
-
-**Full restore** to original vaults or a DR recovery vault:
-
-```powershell
-.\scripts\Restore-1Password.ps1 `
-    -ArchivePath "C:\Backups\1Password\BCDR_1PW_20260309_020000.zip.cms" `
-    -PfxPath ".\BCDR_1PW_Backup_Key.pfx" `
-    -Restore -TargetVault "DR-Recovery"
-```
-
-See [docs/RECOVERY.md](docs/RECOVERY.md) for the full runbook including manual decrypt instructions.
+Logs are JSON lines on stderr. They contain IDs and counts, never titles, values or file content. Only `check` also shows vault names. An error line names the vault ID and the item ID, which you can look up in 1Password.
 
 ## Security Model
 
-| Secret | Storage | Access |
+| Secret | Where it is | Who can use it |
 |---|---|---|
-| 1Password data | Encrypted `.zip.cms` archives | Requires .pfx private key |
-| AES-256 key | CMS envelope inside each archive | Requires .pfx private key |
-| Certificate private key (.pfx) | **Physical safe only** | Never stored digitally on any server |
-| Certificate public key (.cer) | Windows certificate store | Encrypt only -- cannot decrypt |
-| Service account token | DPAPI-encrypted file (`Export-Clixml`) | Same Windows user + same machine only |
+| 1Password data | Encrypted `.tar.gz.age` archives | Only the holder of the recovery key |
+| Recovery key (private) | **Physical safe only** | Never on the backup host |
+| Public key | `AGE_RECIPIENT` | Encrypt only |
+| Service account token | `backerupper.env` (mode 600) or a secret file | The container, read-only vault access |
 
-**Key principle**: The backup server can create encrypted archives but **cannot decrypt them**. Decryption requires the `.pfx` from the physical safe.
+Run the container as [compose.yaml](compose.yaml) does: read-only root filesystem, all capabilities dropped, no new privileges, non-root user, no published port. Allow network egress only to 1Password.
 
-**Limit**: The HMAC proves that an archive was not changed after the backup. It does not prove who made the archive: a person who has the public certificate and write access to `BackupPath` can put a complete forged archive there. Restrict write access to `BackupPath`, and review the extracted data before you use `-Restore`.
+**Limits:**
+- `age` proves that an archive was not changed after it was made. It does not prove who made it: a person with the public key and write access to the backup folder can put a complete forged archive there. Restrict write access to that folder.
+- A service account does not get access to new vaults automatically. A vault it cannot read is not in the backup and makes no error. See the SOP in [docs/SERVICE-ACCOUNT-SETUP.md](docs/SERVICE-ACCOUNT-SETUP.md).
 
-## Vault Coverage SOP
+## What the Alpha Does Not Do
 
-1Password service accounts do **not** auto-inherit access to new vaults and **cannot be modified after creation**. When any vault is created in your org:
+- Restore into 1Password. Recovery gives you the JSON and the files; you put them back by hand or with `op`.
+- Export extra files attached to a Document item.
+- Publish an image. You build it yourself.
+- Read archives of version 1. Use the version 1 restore script for those.
 
-**Automated** (recommended):
-```powershell
-# Sign in as admin, then sync vault access
-op signin
-.\scripts\Sync-VaultAccess.ps1
+## Development
+
+```bash
+docker run --rm -v "$PWD":/src -w /src -e GOFLAGS=-buildvcs=false golang:1.25 sh -c "go vet ./... && go test ./..."
 ```
 
-This detects missing vaults, creates a new service account with full coverage, and stores the token automatically. See the script's `-WhatIf` flag for a dry run.
-
-**Manual alternative**:
-1. Admin Console > Service Accounts > Create new SA with all vaults
-2. Run `.\scripts\Initialize-Credential.ps1` to store the new token
-3. Delete the old SA from Admin Console
-4. Run `.\scripts\Test-VaultCoverage.ps1` to verify
-
-## DR Test Schedule
-
-Test the full restore quarterly. See [docs/RECOVERY.md](docs/RECOVERY.md#dr-test-schedule) for the checklist.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines. For security vulnerabilities, see [SECURITY.md](SECURITY.md).
+The tests use a fake `op` ([testdata/fake-op](testdata/fake-op)). See [CONTRIBUTING.md](CONTRIBUTING.md). For security reports, see [SECURITY.md](SECURITY.md).
 
 ## License
 

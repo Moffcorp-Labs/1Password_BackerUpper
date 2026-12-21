@@ -7,25 +7,22 @@ permissions:
   contents: read
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, shell: pwsh }
-          - { os: windows-latest, shell: pwsh }
-          - { os: windows-latest, shell: powershell }   # Windows PowerShell 5.1
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      # shell does not accept an expression, so there is one step for each shell.
-      - name: Run tests (PowerShell 7)
-        if: matrix.shell == 'pwsh'
-        shell: pwsh
-        run: ./tests/Run-Tests.ps1
-      - name: Run tests (Windows PowerShell 5.1)
-        if: matrix.shell == 'powershell'
-        shell: powershell
-        run: ./tests/Run-Tests.ps1
+      # The Dockerfile's Go image runs the checks, so CI and the image use one toolchain.
+      - name: Format, vet and test
+        run: docker run --rm -v "$PWD":/src -w /src -e GOFLAGS=-buildvcs=false golang:1.25 sh -c 'test -z "$(gofmt -l .)" && go vet ./... && go test ./...'
+      - name: Build image
+        run: docker build -t backerupper:ci .
+      - name: Smoke test (hardened run)
+        run: |
+          docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp --entrypoint /usr/local/bin/op backerupper:ci --version
+          # With no configuration the program must stop with exit code 1.
+          code=0; docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp backerupper:ci || code=$?
+          test "$code" -eq 1
+          code=0; docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp backerupper:ci check || code=$?
+          test "$code" -eq 1

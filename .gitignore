@@ -16,12 +16,13 @@ secret*
 *.1pif
 *.csv
 *.json
-!config/*.example.json
 !package.json
 !package-lock.json
 
-# Config with real values
-config/backup-config.json
+# Backups, recovery keys and the token file
+*.age
+*.partial
+recovery-key*
 
 # macOS
 .DS_Store
