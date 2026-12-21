@@ -7,8 +7,8 @@ assignees: ''
 ---
 
 **Environment**
-- Windows version:
-- PowerShell version (`$PSVersionTable.PSVersion`):
+- Host OS and Docker version:
+- BackerUpper version or commit:
 - 1Password CLI version (`op --version`):
 - Script:
 

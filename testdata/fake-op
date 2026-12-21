@@ -1,0 +1,29 @@
+#!/bin/sh
+# Fake 1Password CLI for backup_test.go.
+# With FAKE_FAIL=1, vault v2 and item i2 exist and fail.
+fail() { echo "$1" >&2; exit 1; }
+
+[ "$1" = --version ] && { echo 2.41.1; exit 0; }
+[ "$OP_INCLUDE_ARCHIVE" = true ] || fail "archive not included"
+
+case "$1 $2" in
+  "vault list")
+    if [ -n "$FAKE_FAIL" ]; then echo '[{"id":"v1","name":"Good"},{"id":"v2","name":"Bad"}]'
+    else echo '[{"id":"v1","name":"Good"}]'; fi ;;
+  "item list")
+    [ "$4" = v1 ] || fail "vault unavailable"
+    broken=""
+    [ -n "$FAKE_FAIL" ] && broken='{"id":"i2","title":"Broken","category":"LOGIN"},'
+    echo '[{"id":"i1","title":"Login","category":"LOGIN"},'"$broken"'{"id":"i3","title":"My/Doc","category":"DOCUMENT"},{"id":"i4","title":"With file","category":"LOGIN"}]' ;;
+  "item get")
+    case "$3" in
+      i2) fail "item unavailable" ;;
+      i4) echo '{"id":"i4","title":"With file","category":"LOGIN","files":[{"id":"f1","name":"a.txt"}]}' ;;
+      *)  echo '{"id":"'"$3"'","title":"x","category":"LOGIN"}' ;;
+    esac ;;
+  "document get") printf 'doc-bytes' ;;
+  "read --no-newline")
+    [ "$3" = "op://v1/i4/f1" ] || fail "bad reference $3"
+    printf 'att-bytes' ;;
+  *) fail "fake-op: unexpected: $*" ;;
+esac

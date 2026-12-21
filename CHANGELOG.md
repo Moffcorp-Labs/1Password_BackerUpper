@@ -4,7 +4,27 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [1.1.0] - Unreleased
+## [2.0.0-alpha.1] - Unreleased
+
+Version 2 is a rewrite in Go that runs as a container. Version 1 (PowerShell, Windows) is on the `v1-powershell` branch and gets security fixes only.
+
+### Added
+- One static Go program, `backerupper`, that makes one backup and exits with code 0, 1 or 2
+- Container image: non-root, no shell, base images pinned by digest, `op` CLI 2.44.0 from the official image
+- Archives are `tar.gz` encrypted with `age`. The standard `age` and `tar` tools recover them
+- The export is streamed into the encrypted archive: no plaintext on disk
+- Token from `OP_SERVICE_ACCOUNT_TOKEN` or from a secret file (`OP_SERVICE_ACCOUNT_TOKEN_FILE`)
+- `compose.yaml` with a hardened run configuration
+
+### Changed
+- Archive format. Version 2 does not read version 1 archives (`.zip.cms`): use the version 1 restore script for those
+- Logs are JSON lines with IDs and counts only
+
+### Removed
+- The PowerShell scripts, the Windows scheduled task, the certificate and DPAPI setup
+- Automatic restore into 1Password, `Sync-VaultAccess` and `Test-VaultCoverage`
+
+## [1.1.0] - on branch `v1-powershell`
 
 ### Added
 - `Sync-VaultAccess.ps1` -- Detect and fix service account vault coverage gaps automatically
