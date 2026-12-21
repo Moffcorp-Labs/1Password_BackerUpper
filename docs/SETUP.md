@@ -126,6 +126,8 @@ Start-ScheduledTask -TaskName '1Password BCDR Backup' -TaskPath '\BCDR\'
 
 Check logs in `<BackupPath>\logs\`.
 
+Task result codes: `0` is a complete backup. `2` is an incomplete backup: one or more vaults, items or files failed to export, the archive is kept and no old backup is pruned. `1` is a failed run with no archive. Monitor the task result and treat each value that is not `0` as an alert.
+
 ## Post-Setup Checklist
 
 - [ ] Service account created with access to ALL current vaults
