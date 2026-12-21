@@ -22,9 +22,7 @@ secret*
 # Backups, recovery keys and the token file
 *.age
 *.partial
-backups/
 recovery-key*
-op_token
 
 # macOS
 .DS_Store

@@ -31,7 +31,7 @@ The backup authenticates to 1Password via a **Service Account** -- a non-human i
 After creation, 1Password displays the service account token **once**. It starts with `ops_`.
 
 1. Copy the token immediately
-2. Save it in a file that holds only the token, readable only by you, for example `op_token` next to `compose.yaml`
+2. Put it in `backerupper.env` on the backup host, as the README shows, and run `chmod 600 backerupper.env`
 3. The token cannot be viewed again -- if lost, you must regenerate it
 
 Do not put the token in a command line, in `compose.yaml` or in git.
@@ -44,7 +44,7 @@ When ANY new vault is created in your organization:
 
 1. Create a new service account in **Settings → Service Accounts**
 2. Grant **Read Items** to ALL vaults
-3. Replace the content of the token file with the new token
+3. Replace the token in `backerupper.env`
 4. Run one backup and check that the new vault ID is in the log and the exit code is 0
 5. Delete the old service account
 
@@ -65,7 +65,7 @@ To rotate the service account token:
 1. Go to **Settings → Service Accounts → BCDR-Backup**
 2. Click **Regenerate Token**
 3. Copy the new token
-4. Replace the content of the token file on the backup host
+4. Replace the token in `backerupper.env` on the backup host
 5. Run one backup and check that the exit code is 0
 
 ## Troubleshooting
@@ -73,6 +73,6 @@ To rotate the service account token:
 | Symptom | Cause | Fix |
 |---|---|---|
 | Exit code 1, "no vaults accessible" | Service account has no vault grants | Grant vault access in admin console |
-| Exit code 1 with an `op` authentication error | Token expired or regenerated | Put the current token in the token file |
+| Exit code 1 with an `op` authentication error | Token expired or regenerated | Put the current token in `backerupper.env` |
 | A vault is not in the log | New vault not shared with service account | Add vault access per SOP above |
 | Exit code 2 with item errors | Service account lacks Read Items | Edit vault access in admin console |

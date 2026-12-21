@@ -20,6 +20,7 @@ import (
 	"filippo.io/age"
 )
 
+// An archive is named <prefix><UTC time in tsLayout>.tar.gz.age.
 const (
 	prefix   = "BCDR_1PW_"
 	tsLayout = "20060102_150405"
@@ -28,6 +29,7 @@ const (
 // IDs go into op arguments and archive paths, so they must be plain.
 var idRE = regexp.MustCompile(`^[A-Za-z0-9]{1,64}$`)
 
+// vaultStat is one vault in the manifest. ID and Name are read from op's vault JSON.
 type vaultStat struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
@@ -37,6 +39,7 @@ type vaultStat struct {
 	Failures    int    `json:"failures"`
 }
 
+// manifest is manifest.json, the last entry of each archive.
 type manifest struct {
 	FormatVersion int         `json:"formatVersion"`
 	Timestamp     string      `json:"timestamp"`
@@ -48,6 +51,7 @@ type manifest struct {
 	Vaults        []vaultStat `json:"vaults"`
 }
 
+// item holds the fields this program needs from op's item JSON.
 type item struct {
 	ID       string `json:"id"`
 	Title    string `json:"title"`
@@ -60,9 +64,12 @@ type item struct {
 
 // op runs the 1Password CLI and returns its stdout.
 func op(ctx context.Context, args ...string) ([]byte, error) {
+	// One call that hangs must not hang the backup for ever.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "op", args...)
+	// Archived items are still data: op leaves them out unless this is set.
+	cmd.Env = append(os.Environ(), "OP_INCLUDE_ARCHIVE=true")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -71,11 +78,13 @@ func op(ctx context.Context, args ...string) ([]byte, error) {
 		if len(msg) > 300 {
 			msg = msg[:300]
 		}
-		return nil, fmt.Errorf("op %s %s: %w: %s", args[0], args[min(1, len(args)-1)], err, msg)
+		// Only the command name: later arguments hold IDs and paths.
+		return nil, fmt.Errorf("op %s: %w: %s", args[0], err, msg)
 	}
 	return out, nil
 }
 
+// add writes one file to the archive.
 func add(tw *tar.Writer, name string, data []byte) error {
 	if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(data)), ModTime: time.Now()}); err != nil {
 		return err
@@ -102,9 +111,6 @@ func cleanName(s string) string {
 // A returned error means no usable backup. A failed vault, item or file
 // is counted in the manifest and the export continues.
 func export(ctx context.Context, tw *tar.Writer) (manifest, error) {
-	// Archived items are still data: op leaves them out unless this is set.
-	os.Setenv("OP_INCLUDE_ARCHIVE", "true")
-
 	m := manifest{FormatVersion: 1, Timestamp: time.Now().UTC().Format(time.RFC3339)}
 	if v, err := op(ctx, "--version"); err == nil {
 		m.OpVersion = strings.TrimSpace(string(v))
@@ -127,9 +133,9 @@ func export(ctx context.Context, tw *tar.Writer) (manifest, error) {
 		if err := json.Unmarshal(raw, &st); err != nil || !idRE.MatchString(st.ID) {
 			return m, errors.New("vault list: unexpected entry")
 		}
-		fail := func(what string, err error) {
+		fail := func(what, itemID string, err error) {
 			st.Failures++
-			slog.Error(what, "vault", st.ID, "error", err.Error())
+			slog.Error(what, "vault", st.ID, "item", itemID, "error", err.Error())
 		}
 		dir := "vaults/" + st.ID + "/"
 
@@ -142,7 +148,7 @@ func export(ctx context.Context, tw *tar.Writer) (manifest, error) {
 			err = json.Unmarshal(out, &items)
 		}
 		if err != nil {
-			fail("item list failed", err)
+			fail("item list failed", "", err)
 		}
 
 		for _, it := range items {
@@ -150,12 +156,12 @@ func export(ctx context.Context, tw *tar.Writer) (manifest, error) {
 				return m, err
 			}
 			if !idRE.MatchString(it.ID) {
-				fail("item skipped", errors.New("unexpected item id"))
+				fail("item skipped", "", errors.New("unexpected item id"))
 				continue
 			}
 			full, err := op(ctx, "item", "get", it.ID, "--vault", st.ID, "--format", "json")
 			if err != nil {
-				fail("item get failed", err)
+				fail("item get failed", it.ID, err)
 				continue
 			}
 			if err := add(tw, dir+"items/"+it.ID+".json", full); err != nil {
@@ -168,7 +174,7 @@ func export(ctx context.Context, tw *tar.Writer) (manifest, error) {
 				// shortcut: extra files attached to a DOCUMENT item are not exported, add them if such items exist.
 				data, err := op(ctx, "document", "get", it.ID, "--vault", st.ID)
 				if err != nil {
-					fail("document get failed", err)
+					fail("document get failed", it.ID, err)
 					continue
 				}
 				if err := add(tw, dir+"documents/"+it.ID+"/"+cleanName(it.Title), data); err != nil {
@@ -180,17 +186,17 @@ func export(ctx context.Context, tw *tar.Writer) (manifest, error) {
 
 			var detail item
 			if err := json.Unmarshal(full, &detail); err != nil {
-				fail("item parse failed", err)
+				fail("item parse failed", it.ID, err)
 				continue
 			}
 			for _, f := range detail.Files {
 				if !idRE.MatchString(f.ID) {
-					fail("attachment skipped", errors.New("unexpected file id"))
+					fail("attachment skipped", it.ID, errors.New("unexpected file id"))
 					continue
 				}
 				data, err := op(ctx, "read", "--no-newline", "op://"+st.ID+"/"+it.ID+"/"+f.ID)
 				if err != nil {
-					fail("attachment read failed", err)
+					fail("attachment read failed", it.ID, err)
 					continue
 				}
 				// The file id in the path keeps two attachments with the same name apart.

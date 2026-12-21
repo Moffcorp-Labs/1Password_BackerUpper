@@ -27,6 +27,7 @@ func backup(t *testing.T) (dir string, failures int, entries map[string]string) 
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OP_INCLUDE_ARCHIVE", "") // run must set it for op, the fake op fails without it
 
 	// The same key type that age-keygen makes by default, parsed the same way as AGE_RECIPIENT.
 	id, err := age.GenerateHybridIdentity()

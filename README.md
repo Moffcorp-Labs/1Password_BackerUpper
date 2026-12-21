@@ -25,44 +25,43 @@ your scheduler (cron, compose, Kubernetes CronJob)
 
 ## Quick Start
 
-1. **Make the recovery key** with [`age`](https://age-encryption.org), on a trusted computer and not on the backup host:
+You need Docker with Compose on the backup host, and [`age`](https://age-encryption.org) on a trusted computer.
+
+1. **Make the recovery key** on the trusted computer, not on the backup host:
 
    ```bash
    age-keygen -o recovery-key.txt
    ```
 
-   The command prints the public key (`age1...`). Print `recovery-key.txt`, put it in a physical safe, then delete the file.
+   The command prints the public key (`age1...`); `age-keygen -y recovery-key.txt` prints it again. Print `recovery-key.txt`, put it in a physical safe, then delete the file.
 
-2. **Create a 1Password service account** with read access to each vault. See [docs/SERVICE-ACCOUNT-SETUP.md](docs/SERVICE-ACCOUNT-SETUP.md). Save its token in a file `op_token` that only you can read.
+2. **Create a 1Password service account** with read access to each vault. See [docs/SERVICE-ACCOUNT-SETUP.md](docs/SERVICE-ACCOUNT-SETUP.md).
 
-3. **Build the image:**
+3. **On the backup host, clone this repository and create the file `backerupper.env`** in it, with these two lines. Then run `chmod 600 backerupper.env`.
 
-   ```bash
-   docker build -t backerupper .
+   ```
+   OP_SERVICE_ACCOUNT_TOKEN=ops_your_token
+   AGE_RECIPIENT=age1your_public_key
    ```
 
-4. **Prepare the backup folder.** The container runs as user ID 65532:
+4. **Run a backup**, then show its exit code:
 
    ```bash
-   mkdir -p backups && sudo chown 65532:65532 backups && sudo chmod 700 backups
+   docker compose run --rm backup; echo "exit code: $?"
    ```
 
-5. **Run a backup.** Put your public key in `AGE_RECIPIENT` in [compose.yaml](compose.yaml), then:
+   The first run builds the image. A complete backup ends with a log line `"msg":"archive written"` and exit code 0.
 
-   ```bash
-   docker compose run --rm backup
-   ```
+5. **Schedule it** with the scheduler you already have. For cron: `0 2 * * * cd /path/to/1Password_BackerUpper && docker compose run --rm backup`. Alert on each exit code that is not 0.
 
-   Then check the exit code with `echo $?`.
-
-6. **Schedule it** with the scheduler you already have, for example cron: `0 2 * * * cd /opt/backerupper && docker compose run --rm backup`. Alert on each exit code that is not 0.
+Archives go to the Docker volume `backups`. For a real deployment, change the volume in [compose.yaml](compose.yaml) to a folder or a network share that is not on the backup host's own disk, and make it writable by user ID 65532.
 
 ## Configuration
 
 | Variable | Default | Description |
 |---|---|---|
 | `OP_SERVICE_ACCOUNT_TOKEN` | | The service account token. |
-| `OP_SERVICE_ACCOUNT_TOKEN_FILE` | | Path of a file that holds the token. Used when the variable above is empty. Preferred: it keeps the token out of `docker inspect`. |
+| `OP_SERVICE_ACCOUNT_TOKEN_FILE` | | Path of a file that holds the token, for Kubernetes or Swarm secrets. Used when the variable above is empty. |
 | `AGE_RECIPIENT` | required | The `age` public key. One or more, one key on each line. |
 | `BACKUP_DIR` | `/backup` | Where archives go. |
 | `RETENTION_DAYS` | `7` | Archives older than this are removed after a complete backup. |
@@ -75,7 +74,7 @@ your scheduler (cron, compose, Kubernetes CronJob)
 | 2 | Incomplete backup: one or more vaults, items or files failed. The archive is kept and no old archive is pruned. | Read the log lines with `"level":"ERROR"`. |
 | 1 | No backup. No archive was written. | Read the log. Check the token and the configuration. |
 
-Logs are JSON lines on stderr. They contain IDs and counts, never titles, values or file content.
+Logs are JSON lines on stderr. They contain IDs and counts, never titles, values or file content. An error line names the vault ID and the item ID, which you can look up in 1Password.
 
 ## Security Model
 
@@ -84,7 +83,7 @@ Logs are JSON lines on stderr. They contain IDs and counts, never titles, values
 | 1Password data | Encrypted `.tar.gz.age` archives | Only the holder of the recovery key |
 | Recovery key (private) | **Physical safe only** | Never on the backup host |
 | Public key | `AGE_RECIPIENT` | Encrypt only |
-| Service account token | Secret file or environment variable | The container, read-only vault access |
+| Service account token | `backerupper.env` (mode 600) or a secret file | The container, read-only vault access |
 
 Run the container as [compose.yaml](compose.yaml) does: read-only root filesystem, all capabilities dropped, no new privileges, non-root user, no published port. Allow network egress only to 1Password.
 

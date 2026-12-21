@@ -2,16 +2,13 @@
 services:
   backup:
     build: .
-    environment:
-      OP_SERVICE_ACCOUNT_TOKEN_FILE: /run/secrets/op_token
-      # Your age PUBLIC key from age-keygen. The private key stays in the safe.
-      AGE_RECIPIENT: "age1replace_me"
-      RETENTION_DAYS: "7"
-    secrets:
-      - op_token
+    image: backerupper:alpha
+    # backerupper.env holds OP_SERVICE_ACCOUNT_TOKEN and AGE_RECIPIENT. Do not commit it.
+    env_file: backerupper.env
     volumes:
-      # Must be writable by user ID 65532.
-      - ./backups:/backup
+      # For a host folder or a network share, use a path here in place of
+      # "backups" and make it writable by user ID 65532.
+      - backups:/backup
     read_only: true
     tmpfs:
       - /tmp
@@ -20,7 +17,5 @@ services:
     security_opt:
       - no-new-privileges:true
 
-secrets:
-  op_token:
-    # A file that holds only the ops_... token. Do not commit it.
-    file: ./op_token
+volumes:
+  backups:
